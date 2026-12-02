@@ -211,4 +211,26 @@ function toOpenAIToolCalls(calls) {
   }));
 }
 
-module.exports = { normalizeTools, buildToolPrompt, ToolCallParser, toOpenAIToolCalls };
+/**
+ * 产出「强约束提示词」正文（用户给的那份 136 行模板）。
+ *
+ * 与 buildToolPrompt 的区别：
+ *   buildToolPrompt 只在请求带 tools 时产出，且是极简短句后缀；
+ *   本函数【始终】产出完整模板，用于不带 tools 的普通对话。
+ *
+ * 模板里的 {{START}} / {{END}} 会替换成面板配的标记；
+ * 模板按 mtime 缓存，改文件即时生效，不用重启。
+ */
+function buildStrictPrompt() {
+  const tpl = loadPromptTemplate();
+  if (!tpl) return '';
+  const s = store.getSettings();
+  const start = s.toolCallStart || '<<<TOOL_CALL>>>';
+  const end = s.toolCallEnd || '<<<END_TOOL_CALL>>>';
+  return tpl.split('{{START}}').join(start).split('{{END}}').join(end);
+}
+
+module.exports = {
+  normalizeTools, buildToolPrompt, buildStrictPrompt,
+  loadPromptTemplate, ToolCallParser, toOpenAIToolCalls,
+};

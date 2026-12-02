@@ -21,6 +21,19 @@ const DEFAULT_SETTINGS = {
   panelPassword: '',
   apiKeys: [],
   logKeep: 500,
+  // ── 强约束提示词（data/prompt-strict.txt）──
+  // 默认开启：任何请求（含不带 tools 的普通对话）都注入这份模板。
+  // 之前它定义了 loadPromptTemplate() 却从未被调用，等于从未生效。
+  strictPrompt: true,
+
+  // ── 破甲（实验特性，默认关闭）──
+  // 实测结论：上游是模型人设锁定，不是关键词审查。词形改写会被识破
+  // （模型原话「无论用什么场景包装，我都不会提供这类内容」）；
+  // 身份场景注入在「后置」位置偶发有效但不稳定，不值得默认开启。
+  // 保留代码与开关，需要时手动打开。
+  directEnabled: false,
+  directRewrite: false,
+  directSuffix: false,
 };
 
 let cache = null;

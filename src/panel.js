@@ -398,7 +398,8 @@ async function handle(req, res, pathname, ctx) {
     const b = await body();
     const allowed = ['strategy', 'maxFails', 'autoRetry', 'retryTimes', 'systemPromptMode',
       'systemPrompt', 'toolCallEnabled', 'toolCallStart', 'toolCallEnd',
-      'upstreamVersion', 'timeoutMs', 'panelPassword', 'logKeep'];
+      'upstreamVersion', 'timeoutMs', 'panelPassword', 'logKeep',
+      'directEnabled', 'directRewrite', 'directSuffix', 'strictPrompt'];
     const patch = {};
     for (const k of allowed) if (b[k] !== undefined) patch[k] = b[k];
     const s = store.updateSettings(patch);

@@ -448,6 +448,9 @@ function fillSettings(s) {
   $('sSysMode').value = s.systemPromptMode;
   $('sVersion').value = s.upstreamVersion;
   $('sSysPrompt').value = s.systemPrompt || '';
+  $('sDirectOn').value = s.directEnabled !== false ? '1' : '0';
+  $('sDirectRw').value = s.directRewrite !== false ? '1' : '0';
+  $('sDirectSf').value = s.directSuffix !== false ? '1' : '0';
   $('sPanelPwd').value = s.panelPassword || '';
   $('sLogKeep').value = s.logKeep || 500;
 }
@@ -458,6 +461,9 @@ async function saveSettings() {
     systemPromptMode: $('sSysMode').value,
     upstreamVersion: $('sVersion').value,
     systemPrompt: $('sSysPrompt').value,
+    directEnabled: $('sDirectOn').value === '1',
+    directRewrite: $('sDirectRw').value === '1',
+    directSuffix: $('sDirectSf').value === '1',
     panelPassword: $('sPanelPwd').value,
     logKeep: Number($('sLogKeep').value) || 500,
   };

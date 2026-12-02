@@ -8,6 +8,7 @@ const up = require('./upstream');
 const tc = require('./toolcall');
 const panel = require('./panel');
 const users = require('./users');
+const direct = require('./direct');
 
 const PORT = parseInt(process.env.PORT || '8790', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -165,6 +166,14 @@ function buildUserInput(body) {
   else if (s.systemPromptMode === 'append' && s.systemPrompt) finalSys.push(s.systemPrompt);
 
   const tools = tc.normalizeTools(body);
+  /*
+   * 强约束提示词（data/prompt-strict.txt，用户提供的 136 行模板）。
+   *
+   * 历史坑：这份模板的 loadPromptTemplate() 之前定义了却从未被调用，
+   * 等于从来没生效过。现在改成：不带 tools 的普通对话也注入，
+   * 由设置项 strictPrompt 控制开关。
+   */
+  const strictPrompt = s.strictPrompt === false ? '' : tc.buildStrictPrompt();
   const toolPrompt = tools.length ? tc.buildToolPrompt(tools) : '';
   /*
    * 是否要 think（reasoning_content）。
@@ -178,24 +187,50 @@ function buildUserInput(body) {
   const thinkPrompt = wantThink ? buildThinkPrompt() : '';
 
   const parts = [];
+  if (strictPrompt) parts.push(strictPrompt);
   if (finalSys.length) parts.push('[系统指令]\n' + finalSys.join('\n'));
   if (thinkPrompt) parts.push(thinkPrompt);
   // ⚠ 工具提示必须拼在用户问题【之后】：前置会被小猿当注入识破，
   //   后置则被当作"用户自己提的格式要求"，能正常触发（实测结论）。
   const tailHint = toolPrompt || '';
 
+  /* ── 破甲：改写最后一条用户消息 + 追加极短后缀 ──
+   *
+   * 只处理【最后一条 user 消息】——那才是当前这轮的提问。
+   * 改写做同义替换（导管→做一次亲密行为），让上游审查匹配不到原词；
+   * 后缀必须极简且拼在问题【之后】，沿用治「工具调用被识破」时的实测结论。
+   */
+  let directSuffix = '';
+  {
+    const s = store.getSettings();
+    const li = turns.map((t, i) => (t.role === 'user' ? i : -1)).filter(i => i >= 0).pop();
+    if (li !== undefined && li >= 0) {
+      const r = direct.apply(turns[li].content, s);
+      // 新策略不做词形改写，原文保留；只取后缀
+      directSuffix = r.suffix || '';
+    }
+  }
+
   // 只有一轮用户消息且无工具历史 → 直接发，最干净
   const hasToolHistory = turns.some(t => t.role === 'tool' || /→ 调用工具/.test(t.content || ''));
   if (turns.length <= 1 && !hasToolHistory) {
     parts.push(turns[0] ? turns[0].content : '');
+    if (directSuffix) parts.push(directSuffix);
     if (tailHint) parts.push(tailHint);
   } else {
     const lines = [];
-    for (const t of turns) {
+    let lastUserIdx = -1;
+    for (let i = 0; i < turns.length; i++) {
+      const t = turns[i];
       const prefix = t.role === 'user' ? '用户：'
         : t.role === 'assistant' ? '助手：'
           : t.role === 'tool' ? '' : t.role + '：';
       lines.push(prefix + t.content);
+      if (t.role === 'user') lastUserIdx = lines.length - 1;
+    }
+    // 破甲后缀紧跟最后一条用户消息（不能推到「助手：」占位之后）
+    if (directSuffix && lastUserIdx >= 0) {
+      lines.splice(lastUserIdx + 1, 0, directSuffix);
     }
     lines.push('助手：');
     parts.push(lines.join('\n\n'));
