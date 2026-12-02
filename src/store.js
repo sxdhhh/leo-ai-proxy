@@ -87,10 +87,19 @@ function load() {
   ensureDir();
   let raw = null;
   try { raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')); } catch { raw = null; }
-  const d = { accounts: [], keys: [], settings: { ...DEFAULT_SETTINGS } };
+  const d = { accounts: [], keys: [], users: [], sessions: [], settings: { ...DEFAULT_SETTINGS } };
   if (raw && typeof raw === 'object') {
     if (Array.isArray(raw.accounts)) d.accounts = raw.accounts.map(norm).filter(Boolean);
     if (Array.isArray(raw.keys)) d.keys = raw.keys.map(normKey).filter(Boolean);
+    /*
+     * users / sessions 必须回填。
+     *
+     * 历史 bug：这里漏了这两项，导致 load() 每次启动都丢掉用户表，
+     * ensureAdmin 看到 0 管理员就重建，persist() 再把空表写回磁盘，
+     * 原有用户被永久覆盖，其账号与密钥变成 ownerId 悬空的孤儿。
+     */
+    if (Array.isArray(raw.users)) d.users = raw.users;
+    if (Array.isArray(raw.sessions)) d.sessions = raw.sessions;
     if (raw.settings && typeof raw.settings === 'object') {
       d.settings = { ...DEFAULT_SETTINGS, ...raw.settings };
     }
@@ -138,6 +147,24 @@ function genApiKey(prefix) {
 }
 
 function persist() {
+  /*
+   * 写盘前自检（防覆盖事故）。
+   *
+   * 背景：曾出现 load() 漏读 users 字段，导致每次启动都丢掉用户表，
+   * ensureAdmin 重建管理员后 persist() 把空表写回磁盘，原有用户永久丢失。
+   * 这里加一道护栏：内存里用户表为空、而磁盘上原本有用户时，拒绝写入。
+   */
+  try {
+    if (cache && Array.isArray(cache.users) && cache.users.length === 0) {
+      const disk = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+      if (Array.isArray(disk.users) && disk.users.length > 0) {
+        console.error('[store] 拒绝写盘：内存用户表为空但磁盘上有 %d 个用户，'
+          + '疑似加载异常，已中止本次持久化以免覆盖数据', disk.users.length);
+        return Promise.resolve();
+      }
+    }
+  } catch { /* 磁盘文件不存在或解析失败：正常首次写入 */ }
+
   const snap = JSON.stringify(cache, null, 2);
   chain = chain.then(() => new Promise(res => {
     try {
