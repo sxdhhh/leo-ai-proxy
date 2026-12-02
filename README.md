@@ -198,6 +198,11 @@ PUT    /api/accounts/:id                更新 {name?, cookie?, enabled?, ...}
 DELETE /api/accounts/:id                删除
 POST   /api/accounts/:id/check          单账号探测
 POST   /api/accounts/check-all          全量探测
+GET    /api/keys                        密钥列表
+POST   /api/keys                        新增密钥 {name?, key?, note?}
+POST   /api/keys/generate               生成一个随机密钥（不落库）
+PUT    /api/keys/:id                    更新 {name?, note?, enabled?}
+DELETE /api/keys/:id                    删除
 GET    /api/settings                    读设置
 PUT    /api/settings                    写设置
 GET    /api/logs                        运行日志
@@ -207,21 +212,88 @@ GET    /health                          健康检查
 
 ---
 
-## 七、目录结构
+## 六点五、密钥池
+
+面板「API 密钥」卡片管理，也可用 API 操作。
+
+### 规则
+
+- **密钥池为空时不校验** —— 本机自用方便
+- **一旦有启用的密钥就强制校验** —— 无 key / 错 key 一律 401
+- 每个密钥可独立启停，互不影响
+- 删除立即失效
+- 重复密钥拒绝添加
+- 记录每个密钥的调用次数与最后使用时间
+
+### 两种添加方式
+
+| 方式 | 说明 |
+|---|---|
+| 自动生成 | 留空密钥内容，自动生成 `sk-leo-` + 48 位随机串 |
+| 自定义 | 填入自己的 key（如 `sk-my-key-123`） |
+
+添加后密钥会自动复制到剪贴板，方便直接粘给客户端。
+
+### 客户端配置
+
+```
+API Base : http://127.0.0.1:8790/v1
+API Key  : sk-leo-xxxxxxxx...   （面板里复制的那串）
+```
+
+---
+
+## 七、一键启动
+
+### Windows
+
+双击 **`start.bat`**，或命令行：
+
+```bat
+start.bat           :: 默认 8790
+start.bat 9000      :: 指定端口
+```
+
+会自动找 Node（含 nvm / Program Files 等常见位置）、建目录、探活、打开面板。
+
+### Linux / macOS / Termux
+
+```bash
+./start.sh            # 启动（默认 8790）
+./start.sh 9000       # 指定端口
+./start.sh stop       # 停止
+./start.sh status     # 状态
+./start.sh restart    # 重启
+```
+
+会自动找 node（含 nvm、homebrew、Termux 路径），端口被占会询问是否强杀。
+
+### 环境要求
+
+只要 **Node.js ≥ 18**，无任何 npm 依赖，不需要 `npm install`。
+
+---
+
+## 八、目录结构
 
 ```
 /root/leo-ai-proxy/
 ├── src/
-│   ├── proxy.js       主服务：HTTP 路由 + 对话处理
-│   ├── upstream.js    上游客户端：SSE 解析 + 健康探测
-│   ├── pool.js        号池调度：选号 + 重试
-│   ├── store.js       持久化：账号 + 设置（data/store.json，0600）
-│   ├── toolcall.js    Tool Call：协议注入 + 流式解析
-│   └── panel.js       面板 API + 静态页
-├── public/index.html  面板前端（单文件，无依赖）
-├── data/store.json    账号与设置（自动生成，权限 0600）
-├── analysis/          逆向产物（20 个 bundle 快照）
-├── leo-ai-proxy.service
+│   ├── proxy.js         主服务：HTTP 路由 + 对话处理 + 密钥校验
+│   ├── upstream.js      上游客户端：SSE 解析 + 健康探测 + 空响应重试
+│   ├── pool.js          号池调度：选号 + 重试 + 故障判定
+│   ├── store.js         持久化：账号 / 密钥 / 设置（data/store.json，0600）
+│   ├── toolcall.js      Tool Call：协议注入 + 流式解析
+│   └── panel.js         面板 API + 静态页
+├── public/index.html    面板前端（单文件，无依赖）
+├── data/prompt-strict.txt  Tool Call 强约束提示词模板（可改，即时生效）
+├── data/store.json      账号 / 密钥 / 设置（自动生成，权限 0600，不入库）
+├── start.bat            Windows 一键启动
+├── start.sh             Linux / macOS / Termux 一键启动
+├── run.sh               简版启停脚本
+├── lh-push.sh           推送到 LocalHub
+├── leo-ai-proxy.service systemd 单元
+├── package.json
 └── README.md
 ```
 
@@ -229,7 +301,7 @@ GET    /health                          健康检查
 
 ---
 
-## 八、systemd 部署
+## 九、systemd 部署
 
 ```bash
 cp /root/leo-ai-proxy/leo-ai-proxy.service /etc/systemd/system/
@@ -240,7 +312,7 @@ systemctl status leo-ai-proxy
 
 ---
 
-## 九、排错
+## 十、排错
 
 **400 invalid req**
 请求体缺字段，或 URL 少了 `version` 参数。
@@ -259,7 +331,7 @@ systemctl status leo-ai-proxy
 
 ---
 
-## 十、实测结论汇总
+## 十一、实测结论汇总
 
 | 项 | 状态 |
 |---|---|
@@ -267,9 +339,12 @@ systemctl status leo-ai-proxy
 | 流式对话 | ✅ 通过 |
 | Tool Call（非流式） | ✅ `get_weather {"city":"上海"}` |
 | Tool Call（流式） | ✅ `calculator {"expr":"25*4"}` |
+| Tool Call 触发率 | ✅ 带 tools 连测 10 次，9 次触发 / 0 错误 |
 | 系统提示词追加 | ✅ 生效 |
 | 系统提示词替换 | ✅ 模型收到指令 |
 | 号池轮换 | ✅ |
 | 账号健康探测 | ✅ 昵称 `sxd46372～` userId `1157242893` |
+| 密钥池 | ✅ 13/13 用例通过（增删改查/启停/校验/重复拒绝/清空回退） |
 | 面板 | ✅ 可访问 |
+| 一键启动 bat/sh | ✅ 实测启动成功 |
 | messageId 幂等 | ✅ 已修复，同问连问 3 次得 3 个不同答案 |
