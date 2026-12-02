@@ -29,6 +29,26 @@ function log(...a) {
   if (logs.length > keep) logs.splice(0, logs.length - keep);
 }
 
+/**
+ * 宽容解析布尔值。
+ *
+ * 为什么需要：OpenAI 兼容客户端传布尔字段的方式五花八门 —— 有传真布尔 true 的，
+ * 有传字符串 "true" 的（curl 手拼 JSON、部分 JS/PHP 客户端），有传数字 1 的，
+ * 还有传 "1" / "yes" / "on" 的。早先这里写的是 `body.stream === true`，
+ * 严格全等导致后面三类全部静默退回非流式，表现就是「明明要流式却一口气吐完」。
+ *
+ * 规则：未传（undefined/null/''）→ 用默认值；其余按真值词表判断，认不出的按默认值。
+ */
+function toBool(v, def = false) {
+  if (v === undefined || v === null || v === '') return def;
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0;
+  const s = String(v).trim().toLowerCase();
+  if (['1', 'true', 'yes', 'on', 'y'].includes(s)) return true;
+  if (['0', 'false', 'no', 'off', 'n', 'null', 'undefined'].includes(s)) return false;
+  return def;
+}
+
 function sendJson(res, status, obj) {
   const b = JSON.stringify(obj);
   res.writeHead(status, {
@@ -146,7 +166,15 @@ function buildUserInput(body) {
 
   const tools = tc.normalizeTools(body);
   const toolPrompt = tools.length ? tc.buildToolPrompt(tools) : '';
-  const wantThink = !!(body.thinking || body.reasoning_effort || body.enable_thinking);
+  /*
+   * 是否要 think（reasoning_content）。
+   *
+   * 三个字段任一为真即开启。用 toBool 而不是 !!：`!!"false"` 是 true，
+   * 客户端显式传 "false" 会被误判成要开 think。
+   */
+  const wantThink = toBool(body.thinking, false)
+    || toBool(body.reasoning_effort, false)
+    || toBool(body.enable_thinking, false);
   const thinkPrompt = wantThink ? buildThinkPrompt() : '';
 
   const parts = [];
@@ -390,7 +418,8 @@ function splitThink(text) {
 // ─────── 核心对话 ───────
 async function handleChat(req, res, body) {
   const model = body.model || 'deepseek-r1';
-  const stream = body.stream === true;
+  // 宽容解析：客户端可能传 true / "true" / 1 / "1"，都算要流式
+  const stream = toBool(body.stream, false);
   const { userInput, wantThink } = buildUserInput(body);
 
   if (!userInput) {
@@ -478,7 +507,29 @@ async function handleChat(req, res, body) {
   });
 
   chunk({ role: 'assistant', content: '' });
-  req.on('close', () => { closed = true; });
+  /*
+   * 立刻把响应头和首个 chunk 推出去。
+   *
+   * 小猿上游是「整段生成完再一次性 flush」：实测首字节 3.7s，之后 92 个
+   * data 事件全挤在 2ms 内到达（transfer-encoding: chunked，无压缩）。
+   * 也就是说等待期本来就长，客户端只能靠心跳判断连接没死。
+   *
+   * 这里连发两件事：
+   *   1) flushHeaders —— 不等第一个 write 的隐式 flush，立刻让客户端拿到 200
+   *   2) 注释心跳 —— SSE 规范里以 ':' 开头的行是注释，客户端会忽略，
+   *      但能刷新中间代理（Caddy / LocalHub / 反代的空闲超时）和浏览器的等待状态
+   */
+  if (typeof res.flushHeaders === 'function') res.flushHeaders();
+  res.write(': connected\n\n');
+  const beat = setInterval(() => {
+    if (closed) return;
+    try { res.write(': ping\n\n'); } catch { /* 连接已断 */ }
+  }, 3000);
+  if (beat.unref) beat.unref();
+  const stopBeat = () => { clearInterval(beat); };
+  res.on('close', stopBeat);
+  res.on('finish', stopBeat);
+  req.on('close', () => { closed = true; stopBeat(); });
 
   const think = new ThinkParser(wantThink);
   const toolP = new tc.ToolCallParser();
