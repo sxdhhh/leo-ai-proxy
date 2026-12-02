@@ -105,6 +105,12 @@ button.btn-block{width:100%;padding:11px}
   border:1px solid rgba(255,176,32,.25);border-radius:7px;padding:10px 12px;margin-top:12px;
 }
 .empty{color:var(--dim);text-align:center;padding:24px;font-size:13px}
+/* 登录失败时「密码被重置」的醒目提示 */
+.warn-inline{
+  display:inline-block;color:var(--warn);background:rgba(255,176,32,.12);
+  border:1px solid rgba(255,176,32,.3);border-radius:6px;
+  padding:8px 12px;line-height:1.6;font-size:12.5px;text-align:left;
+}
 .mono{font-family:ui-monospace,Menlo,monospace;font-size:12px;color:var(--dim)}
 
 /* ───── 日志：丝滑滚动（对齐 pk-node LogsScreen）───── */

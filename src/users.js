@@ -43,6 +43,13 @@ function normUser(u) {
     createdAt: Number(u.createdAt || Date.now()),
     lastLogin: Number(u.lastLogin || 0),
     note: String(u.note || ''),
+    /*
+     * 密码是否被管理员重置过、用户还没自己改。
+     *
+     * 用途：这些用户是用默认密码重建的（原哈希已丢失），
+     * 登录后应该立刻提醒他们改密码。改密成功即清除标记。
+     */
+    passwordReset: u.passwordReset === true,
   };
 }
 
@@ -59,6 +66,7 @@ function listUsers() {
   return loadUsers().map(u => ({
     id: u.id, username: u.username, role: u.role, enabled: u.enabled,
     createdAt: u.createdAt, lastLogin: u.lastLogin, note: u.note,
+    passwordReset: u.passwordReset === true,
     accountCount: store.listAccounts().filter(a => a.ownerId === u.id).length,
     keyCount: store.listKeys().filter(k => k.ownerId === u.id).length,
   }));
@@ -97,8 +105,28 @@ function register({ username, password, role }) {
 function login(username, password) {
   const u = getUserByName(username);
   if (!u) throw new Error('用户名或密码错误');
+
+  /*
+   * 被重置过密码的账号，密码错误时给一条能自救的提示。
+   *
+   * 背景：曾经因为 store.load() 漏读 users 导致用户表被清空，
+   * 后来重建了账号并统一设为初始密码。这些账号的 passwordReset 为 true。
+   *
+   * 这里不泄露「密码是什么」（那等于公开密码），
+   * 只说「已被重置为初始密码，请用初始密码登录后立即修改」。
+   * 用户不知道初始密码时，管理员可以单独告知。
+   */
+  if (!verifyPassword(password, u.salt, u.passwordHash)) {
+    if (u.passwordReset === true) {
+      const e = new Error('该账号的密码曾在服务器维护中被重置。'
+        + '请使用管理员发放的初始密码登录，登录后立即到右上角「修改密码」改成自己的。');
+      e.code = 'PASSWORD_RESET';
+      throw e;
+    }
+    throw new Error('用户名或密码错误');
+  }
+
   if (!u.enabled) throw new Error('该账号已被禁用');
-  if (!verifyPassword(password, u.salt, u.passwordHash)) throw new Error('用户名或密码错误');
   u.lastLogin = Date.now();
   persist();
   return u;
@@ -110,7 +138,10 @@ function changePassword(id, oldPwd, newPwd) {
   if (!verifyPassword(oldPwd, u.salt, u.passwordHash)) throw new Error('原密码错误');
   if (String(newPwd || '').length < 6) throw new Error('新密码至少 6 位');
   const { salt, hash } = hashPassword(newPwd);
-  u.salt = salt; u.passwordHash = hash;
+  u.salt = salt;
+  u.passwordHash = hash;
+  // 用户自己改过密码，就不再是「待改初始密码」状态
+  u.passwordReset = false;
   persist();
   return u;
 }

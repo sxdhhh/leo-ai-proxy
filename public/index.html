@@ -47,8 +47,22 @@
     </div>
     <div class="userbox">
       <span id="whoami"></span>
+      <button class="btn-sm ghost" onclick="openPwdBox()">修改密码</button>
       <button class="btn-sm ghost" onclick="doLogout()">退出</button>
     </div>
+  </div>
+
+  <!-- 修改密码 -->
+  <div id="pwdBox" class="addbox" style="display:none">
+    <h3 style="margin:0 0 12px">修改密码</h3>
+    <div class="field"><label>当前密码</label><input id="pwdOld" type="password" autocomplete="current-password"></div>
+    <div class="field"><label>新密码（至少 6 位）</label><input id="pwdNew" type="password" autocomplete="new-password"></div>
+    <div class="field"><label>确认新密码</label><input id="pwdNew2" type="password" autocomplete="new-password"></div>
+    <div class="btns">
+      <button id="pwdBtn" onclick="submitPwd()">确认修改</button>
+      <button class="ghost" onclick="closePwdBox()">取消</button>
+    </div>
+    <p class="login-msg" id="pwdMsg"></p>
   </div>
 
   <div class="stats" id="stats"></div>

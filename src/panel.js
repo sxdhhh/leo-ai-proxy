@@ -104,7 +104,11 @@ async function handle(req, res, pathname, ctx) {
       log(`登录 ${u.username} (${u.role})`);
       sendJson(res, 200, {
         ok: true, token,
-        user: { id: u.id, username: u.username, role: u.role },
+        user: {
+          id: u.id, username: u.username, role: u.role,
+          // 密码是管理员重置的初始值：前端据此提示用户立即改密
+          passwordReset: u.passwordReset === true,
+        },
       });
     } catch (e) {
       sendJson(res, 401, { ok: false, error: e.message });

@@ -14,12 +14,13 @@ function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '"', "'": '&#39;' }[c]));
 }
-function toast(msg, type) {
+function toast(msg, type, ms) {
   const el = $('toast');
   el.textContent = msg;
   el.className = 'toast show ' + (type || '');
   clearTimeout(el._t);
-  el._t = setTimeout(() => { el.className = 'toast ' + (type || ''); }, 2800);
+  // 第三参数可自定义停留时长，默认 2800ms；重要提示（如改密）用更长
+  el._t = setTimeout(() => { el.className = 'toast ' + (type || ''); }, ms || 2800);
 }
 function fmtTime(ts) {
   if (!ts) return '-';
@@ -93,9 +94,57 @@ async function doAuth() {
     toast(AUTH_TAB === 'register' ? '注册成功' : '登录成功', 'ok');
     await enterMain();
   } catch (e) {
-    msg.textContent = e.message;
+    /*
+     * 登录失败的提示。
+     *
+     * 后端对「密码被重置过」的账号返回专门文案（PASSWORD_RESET），
+     * 渲染成醒目样式，避免用户以为是自己记错密码。
+     */
+    const txt = e.message || '登录失败';
+    if (/重置|初始密码/.test(txt)) {
+      msg.innerHTML = '<span class="warn-inline">' + esc(txt) + '</span>';
+    } else {
+      msg.textContent = txt;
+    }
   } finally {
     $('authBtn').disabled = false;
+  }
+}
+
+// ─────────── 修改密码 ───────────
+function openPwdBox() {
+  $('pwdBox').style.display = 'block';
+  $('pwdMsg').textContent = '';
+  $('pwdOld').value = '';
+  $('pwdNew').value = '';
+  $('pwdNew2').value = '';
+  $('pwdOld').focus();
+}
+function closePwdBox() {
+  $('pwdBox').style.display = 'none';
+}
+async function submitPwd() {
+  const msg = $('pwdMsg');
+  msg.textContent = '';
+  const oldPwd = $('pwdOld').value;
+  const newPwd = $('pwdNew').value;
+  const newPwd2 = $('pwdNew2').value;
+  if (!oldPwd) { msg.textContent = '请输入当前密码'; return; }
+  if (newPwd.length < 6) { msg.textContent = '新密码至少 6 位'; return; }
+  if (newPwd !== newPwd2) { msg.textContent = '两次输入的新密码不一致'; return; }
+  if (newPwd === oldPwd) { msg.textContent = '新密码不能和当前密码相同'; return; }
+  $('pwdBtn').disabled = true;
+  try {
+    await api('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ oldPassword: oldPwd, newPassword: newPwd }),
+    });
+    closePwdBox();
+    toast('密码已修改', 'ok');
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $('pwdBtn').disabled = false;
   }
 }
 
@@ -114,6 +163,19 @@ async function enterMain() {
   $('whoami').textContent = ME.username + (ME.role === 'admin' ? ' · 管理员' : '');
   $('usersCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   $('settingsCard').style.display = ME.role === 'admin' ? 'block' : 'none';
+  /*
+   * 密码是管理员重置的初始值 → 登录后立刻提醒改密。
+   *
+   * 这些账号是在服务器维护中重建的，用的是统一初始密码。
+   * 提醒放在登录成功之后，不打断登录流程；改完密码后后端会清掉这个标记，
+   * 下次登录就不再提示。
+   */
+  if (ME.passwordReset === true) {
+    setTimeout(() => {
+      toast('你的密码是管理员设置的初始密码，请立即点右上角「修改密码」改成自己的', 'err', 8000);
+      openPwdBox();
+    }, 400);
+  }
   await loadOverview();
   if (ME.role === 'admin') await loadUsers();
   await loadLogs();
