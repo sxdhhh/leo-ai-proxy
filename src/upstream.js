@@ -228,4 +228,106 @@ async function chat(cookie, { userInput, version = '3.141.1', timeoutMs = 180000
   return { ok: true, status: 200, text, sessionId: sid, messageId: mid, remain };
 }
 
-module.exports = { request, checkAccount, chat, buildBody, frameText, frameEnd, parseFrame, T, HOST };
+// ═══════════════ 图片上传 ═══════════════
+// 逆向确认（2026-12-02）：
+//   POST /leo-gallery/api/image/upload?version=3.141.1&sign=<sign>
+//   multipart: ossClientName=ai-image, imageFile=<file>
+//   ⚠ 必须带 sign，缺了返回 417
+//   返回: {"url":"https://leo.fbcontent.cn/leo-gallery/ai-image/xxx.jpg","spam":false}
+//
+// sign 由 pk-node 的纯 JS 实现计算（模拟 arm64 lre.so）。
+
+let signFn = null;
+let signTried = false;
+
+/** 惰性加载 sign 计算器：优先用环境变量给出的模块路径。 */
+function getSigner() {
+  if (signTried) return signFn;
+  signTried = true;
+  const candidates = [
+    process.env.LEO_SIGN_MODULE,
+    '/root/pk-node/src/native',
+    '../pk-node/src/native',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      const m = require(p);
+      if (m && typeof m.calcSign === 'function') {
+        signFn = (path, version) => m.calcSign(path, { version });
+        return signFn;
+      }
+    } catch { /* 试下一个 */ }
+  }
+  return null;
+}
+
+/** 上传图片。返回 {ok, url, spam, reason} */
+async function uploadImage(cookie, buf, { filename = 'file.jpg', contentType = 'image/jpeg',
+  version = '3.141.1', timeoutMs = 60000 } = {}) {
+  const signer = getSigner();
+  const base = '/leo-gallery/api/image/upload';
+  const q = new URLSearchParams({
+    _productId: PRODUCT_ID, _appId: APP_ID, version,
+  });
+  if (signer) q.set('sign', signer(base, version));
+
+  const boundary = '----LeoFormBoundary' + Math.random().toString(36).slice(2, 14);
+  const CRLF = '\r\n';
+
+  const parts = [];
+  parts.push(Buffer.from(
+    `--${boundary}${CRLF}` +
+    `Content-Disposition: form-data; name="ossClientName"${CRLF}${CRLF}` +
+    `ai-image${CRLF}`));
+  parts.push(Buffer.from(
+    `--${boundary}${CRLF}` +
+    `Content-Disposition: form-data; name="imageFile"; filename="${filename}"${CRLF}` +
+    `Content-Type: ${contentType}${CRLF}${CRLF}`));
+  parts.push(buf);
+  parts.push(Buffer.from(`${CRLF}--${boundary}--${CRLF}`));
+  const payload = Buffer.concat(parts);
+
+  return new Promise((resolve) => {
+    const u = new URL(HOST + base + '?' + q.toString());
+    const req = https.request({
+      protocol: u.protocol, hostname: u.hostname, port: 443,
+      path: u.pathname + u.search, method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        'Accept': 'application/json, text/plain, */*',
+        'Origin': HOST,
+        'Referer': HOST + '/bh5/leo-web-ai-chat/single-chat.html',
+        'Cookie': cookie,
+        'Content-Type': 'multipart/form-data; boundary=' + boundary,
+        'Content-Length': payload.length,
+      },
+      timeout: timeoutMs,
+    }, res => {
+      let d = '';
+      res.setEncoding('utf8');
+      res.on('data', c => { d += c; });
+      res.on('end', () => {
+        let j = null;
+        try { j = JSON.parse(d); } catch { /* ignore */ }
+        if (res.statusCode === 200 && j && j.url) {
+          resolve({ ok: true, url: j.url, spam: !!j.spam });
+        } else {
+          resolve({
+            ok: false,
+            reason: `HTTP ${res.statusCode} ${d.slice(0, 200)}`,
+            needSign: res.statusCode === 417,
+          });
+        }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('上传超时')));
+    req.on('error', e => resolve({ ok: false, reason: '网络错误: ' + e.message }));
+    req.write(payload);
+    req.end();
+  });
+}
+
+module.exports = {
+  request, checkAccount, chat, buildBody, frameText, frameEnd, parseFrame,
+  uploadImage, getSigner, T, HOST,
+};

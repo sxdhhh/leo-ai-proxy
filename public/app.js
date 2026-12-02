@@ -1,0 +1,650 @@
+'use strict';
+/* 小猿 AI 号池面板 前端 */
+
+const TOKEN_KEY = 'leo_panel_token';
+let TOKEN = localStorage.getItem(TOKEN_KEY) || '';
+let ME = null;
+let OVERVIEW = null;
+let AUTH_TAB = 'login';
+let ADD_TAB = 'sms';
+
+// ─────────── 基础 ───────────
+function $(id) { return document.getElementById(id); }
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '"', "'": '&#39;' }[c]));
+}
+function toast(msg, type) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast show ' + (type || '');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.className = 'toast ' + (type || ''); }, 2800);
+}
+function fmtTime(ts) {
+  if (!ts) return '-';
+  const d = new Date(ts), p = n => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 统一请求：自动带 token（这是 401 的根因修复点） */
+async function api(path, opts) {
+  const o = Object.assign({ headers: {} }, opts || {});
+  o.headers = Object.assign({ 'Content-Type': 'application/json' }, o.headers || {});
+  if (TOKEN) o.headers['Authorization'] = 'Bearer ' + TOKEN;
+
+  const r = await fetch(path, o);
+  let data = null;
+  try { data = await r.json(); } catch { data = null; }
+
+  if (r.status === 401) {
+    // token 失效 → 回登录页
+    TOKEN = '';
+    localStorage.removeItem(TOKEN_KEY);
+    showLogin();
+    throw new Error((data && (data.error || data.message)) || '未登录');
+  }
+  if (!r.ok) {
+    const msg = (data && (data.error || data.message)) || ('HTTP ' + r.status);
+    throw new Error(msg);
+  }
+  return data;
+}
+
+// ─────────── 登录页 ───────────
+function showLogin() {
+  $('loginPage').style.display = 'flex';
+  $('mainPage').style.display = 'none';
+}
+function showMain() {
+  $('loginPage').style.display = 'none';
+  $('mainPage').style.display = 'block';
+}
+
+function setAuthTab(tab) {
+  AUTH_TAB = tab;
+  document.querySelectorAll('#authTabs .tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  $('regPass2Wrap').style.display = tab === 'register' ? 'block' : 'none';
+  $('authBtn').textContent = tab === 'register' ? '注册' : '登录';
+  $('authMsg').textContent = '';
+}
+
+async function doAuth() {
+  const name = $('auName').value.trim();
+  const pass = $('auPass').value;
+  const msg = $('authMsg');
+  msg.textContent = '';
+
+  if (!name || !pass) { msg.textContent = '请填写用户名和密码'; return; }
+  if (AUTH_TAB === 'register') {
+    if (pass !== $('auPass2').value) { msg.textContent = '两次密码不一致'; return; }
+    if (pass.length < 6) { msg.textContent = '密码至少 6 位'; return; }
+  }
+
+  $('authBtn').disabled = true;
+  try {
+    const path = AUTH_TAB === 'register' ? '/api/auth/register' : '/api/auth/login';
+    const r = await api(path, { method: 'POST', body: JSON.stringify({ username: name, password: pass }) });
+    TOKEN = r.token;
+    localStorage.setItem(TOKEN_KEY, TOKEN);
+    ME = r.user;
+    toast(AUTH_TAB === 'register' ? '注册成功' : '登录成功', 'ok');
+    await enterMain();
+  } catch (e) {
+    msg.textContent = e.message;
+  } finally {
+    $('authBtn').disabled = false;
+  }
+}
+
+async function doLogout() {
+  try { await api('/api/auth/logout', { method: 'POST' }); } catch { /* 忽略 */ }
+  TOKEN = '';
+  localStorage.removeItem(TOKEN_KEY);
+  ME = null;
+  showLogin();
+  toast('已退出');
+}
+
+// ─────────── 主面板 ───────────
+async function enterMain() {
+  showMain();
+  $('whoami').textContent = ME.username + (ME.role === 'admin' ? ' · 管理员' : '');
+  $('usersCard').style.display = ME.role === 'admin' ? 'block' : 'none';
+  $('settingsCard').style.display = ME.role === 'admin' ? 'block' : 'none';
+  await loadOverview();
+  if (ME.role === 'admin') await loadUsers();
+  await loadLogs();
+  await loadChainInfo();
+}
+
+async function loadOverview() {
+  try {
+    OVERVIEW = await api('/api/overview');
+    renderStats();
+    renderAccounts();
+    renderKeys();
+    if (ME.role === 'admin') fillSettings(OVERVIEW.settings);
+  } catch (e) {
+    if (e.message !== '未登录') toast('加载失败: ' + e.message, 'err');
+  }
+}
+
+function renderStats() {
+  const p = OVERVIEW.pool;
+  const items = [
+    { n: p.total, l: '账号总数' },
+    { n: p.enabled, l: '已启用' },
+    { n: p.ok, l: '状态正常' },
+    { n: p.invalid, l: '已失效' },
+    { n: p.totalUse, l: '累计调用' },
+  ];
+  if (OVERVIEW.stats) {
+    items.push({ n: OVERVIEW.stats.userCount, l: '用户数' });
+  }
+  $('stats').innerHTML = items.map(x =>
+    `<div class="stat"><div class="n">${x.n}</div><div class="l">${x.l}</div></div>`).join('');
+  $('poolTag').textContent = p.strategy;
+}
+
+function statusBadge(a) {
+  if (!a.enabled) return '<span class="badge b-dim">已停用</span>';
+  if (a.status === 'ok') return '<span class="badge b-ok">正常</span>';
+  if (a.status === 'invalid') return '<span class="badge b-err">失效</span>';
+  return '<span class="badge b-warn">未验证</span>';
+}
+
+function renderAccounts() {
+  const tb = $('accBody');
+  const list = OVERVIEW.accounts;
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="5" class="empty">还没有账号。点「+ 添加账号」，支持短信/密码/Cookie 三种方式</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(a => `
+    <tr>
+      <td>
+        <div>${esc(a.name)}</div>
+        <div class="mono">${esc(a.nickname || '')} ${esc(a.userId || a.yfdU || '')}</div>
+      </td>
+      <td>${statusBadge(a)}</td>
+      <td>${a.useCount}</td>
+      <td>
+        <div class="mono">${esc(a.ownerName || '-')}</div>
+        <div class="mono">${fmtTime(a.lastUsed)}</div>
+        ${a.statusText ? `<div class="mono" style="color:var(--err)">${esc(String(a.statusText).slice(0, 40))}</div>` : ''}
+      </td>
+      <td>
+        <button class="btn-sm ghost" onclick="checkOne('${a.id}')">探测</button>
+        <button class="btn-sm ghost" onclick="toggleAcc('${a.id}',${!a.enabled})">${a.enabled ? '停用' : '启用'}</button>
+        <button class="btn-sm danger" onclick="delAcc('${a.id}','${esc(a.name)}')">删除</button>
+      </td>
+    </tr>`).join('');
+}
+
+function renderKeys() {
+  const tb = $('keyBody');
+  const list = OVERVIEW.keys || [];
+  $('keyTag').textContent = list.filter(k => k.enabled).length + '/' + list.length + ' 启用';
+
+  // 普通用户没有账号时的提示
+  const warn = $('keyWarn');
+  if (!OVERVIEW.canAddKey) {
+    warn.style.display = 'block';
+    warn.textContent = '需要先添加至少一个小猿口算账号，才能创建 API 密钥。';
+  } else {
+    warn.style.display = 'none';
+  }
+
+  if (!list.length) {
+    tb.innerHTML = '<tr><td colspan="4" class="empty">还没有密钥。空池时 API 不校验，任何人可访问</td></tr>';
+    return;
+  }
+  tb.innerHTML = list.map(k => `
+    <tr>
+      <td>
+        <div>${esc(k.name)}</div>
+        ${k.note ? `<div class="mono">${esc(k.note)}</div>` : ''}
+      </td>
+      <td><span class="mono">${esc(k.masked)}</span></td>
+      <td>${k.useCount}</td>
+      <td>
+        <button class="btn-sm ghost" onclick="copyKey('${k.id}')">复制</button>
+        <button class="btn-sm ghost" onclick="toggleKey('${k.id}',${!k.enabled})">${k.enabled ? '停用' : '启用'}</button>
+        <button class="btn-sm danger" onclick="delKey('${k.id}','${esc(k.name)}')">删除</button>
+      </td>
+    </tr>`).join('');
+}
+
+// ─────────── 添加账号（三种方式）───────────
+function showAdd() { $('addBox').style.display = 'block'; }
+function hideAdd() {
+  $('addBox').style.display = 'none';
+  ['addName', 'smsPhone', 'smsCode', 'pwdPhone', 'pwdPass', 'addCookie'].forEach(id => {
+    const el = $(id); if (el) el.value = '';
+  });
+}
+function setAddTab(tab) {
+  ADD_TAB = tab;
+  document.querySelectorAll('#addTabs .tab').forEach(b => {
+    b.classList.toggle('active', b.dataset.tab === tab);
+  });
+  $('paneSms').style.display = tab === 'sms' ? 'block' : 'none';
+  $('panePwd').style.display = tab === 'password' ? 'block' : 'none';
+  $('paneCookie').style.display = tab === 'cookie' ? 'block' : 'none';
+  $('addSubmit').textContent = tab === 'cookie' ? '导入并添加' : '登录并添加';
+}
+
+let smsCountdown = 0;
+async function sendSms() {
+  const phone = $('smsPhone').value.trim();
+  if (!/^1[3-9]\d{9}$/.test(phone)) return toast('手机号格式不对', 'err');
+  const btn = $('smsBtn');
+  btn.disabled = true;
+  try {
+    await api('/api/leo/sms', { method: 'POST', body: JSON.stringify({ phone }) });
+    toast('验证码已发送', 'ok');
+    smsCountdown = 60;
+    const tick = () => {
+      if (smsCountdown <= 0) { btn.disabled = false; btn.textContent = '发送验证码'; return; }
+      btn.textContent = smsCountdown + 's';
+      smsCountdown--;
+      setTimeout(tick, 1000);
+    };
+    tick();
+  } catch (e) {
+    toast('发送失败: ' + e.message, 'err');
+    btn.disabled = false;
+  }
+}
+
+async function submitAdd() {
+  const name = $('addName').value.trim();
+  let body;
+  if (ADD_TAB === 'sms') {
+    const phone = $('smsPhone').value.trim();
+    const code = $('smsCode').value.trim();
+    if (!phone || !code) return toast('请填手机号和验证码', 'err');
+    body = { mode: 'sms', phone, code, name };
+  } else if (ADD_TAB === 'password') {
+    const phone = $('pwdPhone').value.trim();
+    const password = $('pwdPass').value;
+    if (!phone || !password) return toast('请填手机号和密码', 'err');
+    body = { mode: 'password', phone, password, name };
+  } else {
+    const cookie = $('addCookie').value.trim();
+    if (!cookie) return toast('请粘贴 Cookie', 'err');
+    body = { mode: 'cookie', cookie, name };
+  }
+
+  const btn = $('addSubmit');
+  btn.disabled = true;
+  btn.textContent = '登录中…';
+  try {
+    const r = await api('/api/leo/login', { method: 'POST', body: JSON.stringify(body) });
+    toast(`添加成功：${r.nickname || r.account.name}${r.chainFilled ? '（已补设备链）' : ''}`, 'ok');
+    hideAdd();
+    await loadOverview();
+  } catch (e) {
+    toast('添加失败: ' + e.message, 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = ADD_TAB === 'cookie' ? '导入并添加' : '登录并添加';
+  }
+}
+
+async function checkOne(id) {
+  toast('探测中…');
+  try {
+    const r = await api('/api/accounts/' + id + '/check', { method: 'POST' });
+    toast(r.ok ? '正常 ' + (r.nickname || '') : '失败：' + r.reason, r.ok ? 'ok' : 'err');
+    await loadOverview();
+  } catch (e) { toast('探测失败: ' + e.message, 'err'); }
+}
+
+async function checkAll() {
+  toast('全量探测中…');
+  try {
+    const r = await api('/api/accounts/check-all', { method: 'POST' });
+    const ok = r.results.filter(x => x.ok).length;
+    toast(`完成：${ok}/${r.results.length} 正常`, ok ? 'ok' : 'err');
+    await loadOverview();
+  } catch (e) { toast('探测失败: ' + e.message, 'err'); }
+}
+
+async function toggleAcc(id, enabled) {
+  try {
+    await api('/api/accounts/' + id, { method: 'PUT', body: JSON.stringify({ enabled }) });
+    toast(enabled ? '已启用' : '已停用', 'ok');
+    await loadOverview();
+  } catch (e) { toast('操作失败: ' + e.message, 'err'); }
+}
+
+async function delAcc(id, name) {
+  if (!confirm('确定删除账号「' + name + '」？')) return;
+  try {
+    await api('/api/accounts/' + id, { method: 'DELETE' });
+    toast('已删除', 'ok');
+    await loadOverview();
+  } catch (e) { toast('删除失败: ' + e.message, 'err'); }
+}
+
+// ─────────── 密钥 ───────────
+function showAddKey() { $('addKeyBox').style.display = 'block'; }
+function hideAddKey() {
+  $('addKeyBox').style.display = 'none';
+  ['keyName', 'keyNote', 'keyValue'].forEach(id => { const el = $(id); if (el) el.value = ''; });
+}
+async function addKey() {
+  const name = $('keyName').value.trim();
+  const note = $('keyNote').value.trim();
+  const key = $('keyValue').value.trim();
+  try {
+    const r = await api('/api/keys', { method: 'POST', body: JSON.stringify({ name, note, key }) });
+    toast('已添加密钥', 'ok');
+    hideAddKey();
+    await loadOverview();
+    if (r.key) copyText(r.key.key, true);
+  } catch (e) { toast('添加失败: ' + e.message, 'err'); }
+}
+async function quickGenKey() {
+  try {
+    await api('/api/keys', { method: 'POST', body: JSON.stringify({ name: '密钥' + Date.now().toString(36) }) });
+    toast('已生成', 'ok');
+    await loadOverview();
+  } catch (e) { toast('生成失败: ' + e.message, 'err'); }
+}
+async function toggleKey(id, enabled) {
+  try {
+    await api('/api/keys/' + id, { method: 'PUT', body: JSON.stringify({ enabled }) });
+    toast(enabled ? '已启用' : '已停用', 'ok');
+    await loadOverview();
+  } catch (e) { toast('操作失败: ' + e.message, 'err'); }
+}
+async function delKey(id, name) {
+  if (!confirm('确定删除密钥「' + name + '」？删除后立即失效。')) return;
+  try {
+    await api('/api/keys/' + id, { method: 'DELETE' });
+    toast('已删除', 'ok');
+    await loadOverview();
+  } catch (e) { toast('删除失败: ' + e.message, 'err'); }
+}
+async function copyKey(id) {
+  const k = (OVERVIEW.keys || []).find(x => x.id === id);
+  if (!k) return;
+  // 列表里是脱敏的，需要单取一次完整值
+  try {
+    const r = await api('/api/keys');
+    const full = (r.keys || []).find(x => x.id === id);
+    if (full) copyText(full.key);
+  } catch (e) { toast('复制失败: ' + e.message, 'err'); }
+}
+function copyText(text, silent) {
+  const done = () => toast(silent ? '密钥已复制' : '已复制', 'ok');
+  if (navigator.clipboard && window.isSecureContext) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else fallbackCopy(text, done);
+}
+function fallbackCopy(text, done) {
+  const ta = document.createElement('textarea');
+  ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+  document.body.appendChild(ta); ta.select();
+  try { document.execCommand('copy'); done(); }
+  catch { toast('复制失败，请手动选择', 'err'); }
+  document.body.removeChild(ta);
+}
+
+// ─────────── 用户管理 ───────────
+async function loadUsers() {
+  try {
+    const r = await api('/api/users');
+    const tb = $('userBody');
+    $('userTag').textContent = r.users.length + ' 人';
+    tb.innerHTML = r.users.map(u => `
+      <tr>
+        <td>${esc(u.username)}</td>
+        <td>${u.role === 'admin' ? '<span class="badge b-admin">管理员</span>' : '<span class="badge b-dim">普通</span>'}</td>
+        <td class="mono">${u.accountCount} / ${u.keyCount}</td>
+        <td class="mono">${fmtTime(u.lastLogin)}</td>
+        <td>
+          <button class="btn-sm ghost" onclick="toggleUser('${u.id}',${!u.enabled})">${u.enabled ? '禁用' : '启用'}</button>
+          <button class="btn-sm ghost" onclick="setRole('${u.id}','${u.role === 'admin' ? 'user' : 'admin'}')">${u.role === 'admin' ? '降为普通' : '设为管理员'}</button>
+          <button class="btn-sm danger" onclick="delUser('${u.id}','${esc(u.username)}')">删除</button>
+        </td>
+      </tr>`).join('');
+  } catch (e) { /* 非管理员不显示 */ }
+}
+async function toggleUser(id, enabled) {
+  try {
+    await api('/api/users/' + id, { method: 'PUT', body: JSON.stringify({ enabled }) });
+    toast(enabled ? '已启用' : '已禁用', 'ok');
+    await loadUsers();
+  } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+async function setRole(id, role) {
+  try {
+    await api('/api/users/' + id, { method: 'PUT', body: JSON.stringify({ role }) });
+    toast('已修改角色', 'ok');
+    await loadUsers();
+  } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+async function delUser(id, name) {
+  if (!confirm('确定删除用户「' + name + '」？其账号与密钥一并删除。')) return;
+  try {
+    await api('/api/users/' + id, { method: 'DELETE' });
+    toast('已删除', 'ok');
+    await loadUsers();
+    await loadOverview();
+  } catch (e) { toast('失败: ' + e.message, 'err'); }
+}
+
+// ─────────── 设置 ───────────
+function fillSettings(s) {
+  if (!s) return;
+  $('sStrategy').value = s.strategy;
+  $('sMaxFails').value = s.maxFails;
+  $('sSysMode').value = s.systemPromptMode;
+  $('sVersion').value = s.upstreamVersion;
+  $('sSysPrompt').value = s.systemPrompt || '';
+  $('sPanelPwd').value = s.panelPassword || '';
+  $('sLogKeep').value = s.logKeep || 500;
+}
+async function saveSettings() {
+  const body = {
+    strategy: $('sStrategy').value,
+    maxFails: Number($('sMaxFails').value),
+    systemPromptMode: $('sSysMode').value,
+    upstreamVersion: $('sVersion').value,
+    systemPrompt: $('sSysPrompt').value,
+    panelPassword: $('sPanelPwd').value,
+    logKeep: Number($('sLogKeep').value) || 500,
+  };
+  try {
+    await api('/api/settings', { method: 'PUT', body: JSON.stringify(body) });
+    toast('设置已保存', 'ok');
+  } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+}
+
+// ─────────── 测试对话 ───────────
+async function runTest(stream) {
+  const text = $('testInput').value.trim();
+  const out = $('testOut');
+  out.className = 'testout show';
+  out.textContent = '请求中…';
+
+  if (!stream) {
+    try {
+      const r = await api('/api/test', { method: 'POST', body: JSON.stringify({ text }) });
+      out.innerHTML = r.ok
+        ? `<span class="ok">✓ 账号 ${esc(r.account)}</span>\n\n${esc(r.text)}`
+        : `<span class="err">✗ ${esc(r.error || '失败')}</span>`;
+    } catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+    return;
+  }
+
+  // 流式：直接打 /v1/chat/completions
+  out.textContent = '';
+  try {
+    const resp = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN },
+      body: JSON.stringify({ model: 'deepseek-r1', stream: true, messages: [{ role: 'user', content: text }] }),
+    });
+    if (!resp.ok) { out.innerHTML = `<span class="err">HTTP ${resp.status}</span>`; return; }
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '', content = '';
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n\n')) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 2);
+        if (!line.startsWith('data: ')) continue;
+        const p = line.slice(6);
+        if (p === '[DONE]') continue;
+        try {
+          const o = JSON.parse(p);
+          const d = o.choices && o.choices[0] && o.choices[0].delta;
+          if (d && d.content) { content += d.content; out.textContent = content; }
+        } catch { /* ignore */ }
+      }
+    }
+    if (!content) out.textContent = '(无内容)';
+  } catch (e) { out.innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+// ─────────── 日志：丝滑滚动（对齐 pk-node LogsScreen）───────────
+const LOG_SCROLL_ANIMATION_THRESHOLD = 500;   // 距底 >500 直接跳，否则平滑动画
+let logAutoScroll = true;                     // 用户上滑后关闭，滑回底部再开启
+let logAnimating = false;
+
+function initLogScroll() {
+  const box = $('logs');
+  if (!box || box._inited) return;
+  box._inited = true;
+
+  box.addEventListener('scroll', () => {
+    if (logAnimating) return;                 // 动画中不判定，避免自我干扰
+    const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+    logAutoScroll = dist < 40;                // 回到底部附近就恢复自动滚动
+  }, { passive: true });
+
+  // 用户主动上滑（滚轮/触摸）时立刻停掉自动滚动
+  box.addEventListener('wheel', e => {
+    if (e.deltaY < 0) logAutoScroll = false;
+  }, { passive: true });
+  box.addEventListener('touchstart', () => { box._touchY = box.scrollTop; }, { passive: true });
+  box.addEventListener('touchmove', () => {
+    if (box._touchY != null && box.scrollTop < box._touchY - 4) logAutoScroll = false;
+  }, { passive: true });
+}
+
+/** 平滑滚到底部。远距离直接跳，近距离用动画（同 pk-node 阈值策略）。 */
+function scrollLogsToBottom(force) {
+  const box = $('logs');
+  if (!box) return;
+  if (!force && !logAutoScroll) return;
+
+  const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+  if (dist <= 1) return;
+
+  if (dist > LOG_SCROLL_ANIMATION_THRESHOLD) {
+    box.scrollTop = box.scrollHeight;         // 太远，直接跳
+    return;
+  }
+
+  // 近距离：逐帧平滑逼近，带缓动
+  logAnimating = true;
+  const start = box.scrollTop;
+  const target = box.scrollHeight - box.clientHeight;
+  const t0 = performance.now();
+  const dur = Math.min(320, 120 + dist * 0.5);
+
+  const step = now => {
+    const p = Math.min(1, (now - t0) / dur);
+    const ease = 1 - Math.pow(1 - p, 3);       // easeOutCubic
+    box.scrollTop = start + (target - start) * ease;
+    if (p < 1) {
+      requestAnimationFrame(step);
+    } else {
+      box.scrollTop = target;
+      logAnimating = false;
+    }
+  };
+  requestAnimationFrame(step);
+}
+
+async function loadLogs(manual) {
+  try {
+    const r = await api('/api/logs');
+    const box = $('logs');
+    initLogScroll();
+
+    if (!r.logs.length) {
+      box.innerHTML = '<div class="empty">暂无日志</div>';
+      $('logTag').textContent = '0 条';
+      return;
+    }
+
+    // 记录渲染前是否在底部
+    const wasBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    const keep = manual ? true : (logAutoScroll || wasBottom);
+
+    box.innerHTML = r.logs.slice().reverse().map(l => {
+      const cls = /ERROR|失败/.test(l) ? 'e' : (/警告|⚠/.test(l) ? 'w' : '');
+      return `<div class="${cls}">${esc(l)}</div>`;
+    }).join('');
+    $('logTag').textContent = r.logs.length + ' 条';
+
+    if (keep) {
+      logAutoScroll = true;
+      scrollLogsToBottom(manual === true);
+    }
+  } catch { /* 静默 */ }
+}
+
+// ─────────── 设备链信息 ───────────
+async function loadChainInfo() {
+  try {
+    const r = await api('/api/leo/chains');
+    $('chainHint').textContent = r.count
+      ? `内置设备链 ${r.count} 条可用（登录后自动补齐缺失的 ks_*）`
+      : '⚠ 未找到内置设备链，登录后可能缺少 ks_* 导致出题 400';
+  } catch { /* 忽略 */ }
+}
+
+// ─────────── 初始化 ───────────
+function bindEvents() {
+  document.querySelectorAll('#authTabs .tab').forEach(b => {
+    b.onclick = () => setAuthTab(b.dataset.tab);
+  });
+  document.querySelectorAll('#addTabs .tab').forEach(b => {
+    b.onclick = () => setAddTab(b.dataset.tab);
+  });
+  $('authBtn').onclick = doAuth;
+  $('auPass').addEventListener('keydown', e => { if (e.key === 'Enter') doAuth(); });
+  $('auPass2').addEventListener('keydown', e => { if (e.key === 'Enter') doAuth(); });
+}
+
+async function boot() {
+  bindEvents();
+  setAuthTab('login');
+  setAddTab('sms');
+
+  if (!TOKEN) { showLogin(); return; }
+  try {
+    const r = await api('/api/auth/me');
+    ME = r.user;
+    await enterMain();
+  } catch {
+    showLogin();
+  }
+}
+
+boot();

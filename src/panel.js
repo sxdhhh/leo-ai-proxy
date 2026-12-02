@@ -1,10 +1,18 @@
 'use strict';
-// 面板 API：账号池 CRUD / 设置 / 健康探测 / 日志 / 静态页。
+// 面板 API：登录注册 / 账号 / 密钥 / 设置 / 用户管理 / 日志。
+//
+// 权限模型：
+//   admin  看所有账号与密钥、管用户、改全局设置
+//   user   只看自己账号与密钥；必须至少有一个小猿账号才能建密钥
+// 号池全局共享：所有 enabled 账号都参与轮换，与 ownerId 无关。
+
 const fs = require('node:fs');
 const path = require('node:path');
 const store = require('./store');
 const pool = require('./pool');
 const up = require('./upstream');
+const users = require('./users');
+const leoLogin = require('./leo-login');
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -33,22 +41,23 @@ function serveStatic(res, file) {
   return true;
 }
 
-/** 面板鉴权：设置里配了 panelPassword 才校验（query ?pwd= 或 header x-panel-pwd）。 */
-function checkPanel(req, url) {
-  const pwd = store.getSettings().panelPassword || '';
-  if (!pwd) return true;
-  const q = url.searchParams.get('pwd') || '';
-  const h = req.headers['x-panel-pwd'] || '';
-  return q === pwd || h === pwd;
+/** 登录页免鉴权 */
+const PUBLIC_PATHS = new Set([
+  '/api/auth/login', '/api/auth/register', '/api/auth/me', '/api/auth/config',
+]);
+
+/** 脱敏 cookie */
+function maskCookie(c) {
+  return c.length > 40 ? c.slice(0, 12) + '...(' + c.length + '字符)...' + c.slice(-8) : c;
 }
 
 /**
- * 处理面板请求。返回 true 表示已处理。
+ * 主入口。返回 true 表示已处理。
  */
 async function handle(req, res, pathname, ctx) {
   const { readBody, sendJson, tryJson, log, logs } = ctx;
 
-  // 静态页
+  // ── 静态页 ──
   if (pathname === '/panel' || pathname === '/panel/' || pathname === '/') {
     if (serveStatic(res, 'index.html')) return true;
     return false;
@@ -57,43 +66,144 @@ async function handle(req, res, pathname, ctx) {
     if (serveStatic(res, pathname.slice('/static/'.length))) return true;
     return false;
   }
-
   if (!pathname.startsWith('/api/')) return false;
 
   const url = new URL(req.url, 'http://localhost');
-  if (!checkPanel(req, url)) {
-    sendJson(res, 401, { error: '面板密码错误' });
-    return true;
-  }
+  const body = async () => tryJson(await readBody(req)) || {};
 
-  // ── 概览 ──
-  if (pathname === '/api/overview' && req.method === 'GET') {
+  // ═══════════ 认证相关（免登录）═══════════
+  if (pathname === '/api/auth/config' && req.method === 'GET') {
     sendJson(res, 200, {
-      pool: pool.summary(),
-      accounts: store.listAccounts().map(a => ({
-        ...a,
-        // cookie 脱敏：只给前后各 12 字符
-        cookie: a.cookie.length > 40
-          ? a.cookie.slice(0, 12) + '...(' + a.cookie.length + '字符)...' + a.cookie.slice(-8)
-          : a.cookie,
-      })),
-      settings: store.getSettings(),
+      needsSetup: users.countAdmins() === 0,
+      userCount: users.listUsers().length,
     });
     return true;
   }
 
-  // ── 账号 CRUD ──
-  if (pathname === '/api/accounts' && req.method === 'POST') {
-    const b = tryJson(await readBody(req)) || {};
+  if (pathname === '/api/auth/register' && req.method === 'POST') {
+    const b = await body();
     try {
-      const acc = store.addAccount({ name: b.name, cookie: b.cookie, yfdU: b.yfdU });
-      log('新增账号 ' + acc.name);
-      // 添加后立即探测一次
+      const u = users.register({ username: b.username, password: b.password });
+      const token = users.newSession(u.id);
+      log(`注册用户 ${u.username} (${u.role})`);
+      sendJson(res, 200, {
+        ok: true, token,
+        user: { id: u.id, username: u.username, role: u.role },
+      });
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message });
+    }
+    return true;
+  }
+
+  if (pathname === '/api/auth/login' && req.method === 'POST') {
+    const b = await body();
+    try {
+      const u = users.login(b.username, b.password);
+      const token = users.newSession(u.id);
+      log(`登录 ${u.username} (${u.role})`);
+      sendJson(res, 200, {
+        ok: true, token,
+        user: { id: u.id, username: u.username, role: u.role },
+      });
+    } catch (e) {
+      sendJson(res, 401, { ok: false, error: e.message });
+    }
+    return true;
+  }
+
+  if (pathname === '/api/auth/logout' && req.method === 'POST') {
+    const { token } = users.currentUser(req);
+    if (token) users.dropSession(token);
+    sendJson(res, 200, { ok: true });
+    return true;
+  }
+
+  // ── 以下全部需要登录 ──
+  const { user } = users.currentUser(req);
+
+  if (pathname === '/api/auth/me' && req.method === 'GET') {
+    if (!user) return sendJson(res, 401, { ok: false, error: '未登录' }), true;
+    sendJson(res, 200, {
+      ok: true,
+      user: {
+        id: user.id, username: user.username, role: user.role,
+        createdAt: user.createdAt, lastLogin: user.lastLogin,
+      },
+    });
+    return true;
+  }
+
+  if (!user) {
+    sendJson(res, 401, { ok: false, error: '未登录' });
+    return true;
+  }
+
+  const isAdmin = user.role === 'admin';
+
+  // 面板密码（可选，额外的门禁）
+  const panelPwd = store.getSettings().panelPassword || '';
+  if (panelPwd && !isAdmin) {
+    const q = url.searchParams.get('pwd') || req.headers['x-panel-pwd'] || '';
+    if (q !== panelPwd) {
+      sendJson(res, 403, { ok: false, error: '面板密码错误' });
+      return true;
+    }
+  }
+
+  // ═══════════ 概览 ═══════════
+  if (pathname === '/api/overview' && req.method === 'GET') {
+    const allAcc = store.listAccounts();
+    const allKeys = store.listKeys();
+    const myAcc = isAdmin ? allAcc : allAcc.filter(a => a.ownerId === user.id);
+    const myKeys = isAdmin ? allKeys : allKeys.filter(k => k.ownerId === user.id);
+
+    // 用户名字映射（管理员看全量时需要）
+    const nameMap = {};
+    for (const u of users.listUsers()) nameMap[u.id] = u.username;
+
+    sendJson(res, 200, {
+      me: { id: user.id, username: user.username, role: user.role },
+      pool: pool.summary(),
+      accounts: myAcc.map(a => ({
+        ...a,
+        cookie: maskCookie(a.cookie),
+        ownerName: a.ownerId ? (nameMap[a.ownerId] || '(已删除)') : '(系统)',
+      })),
+      keys: myKeys.map(k => ({
+        ...k,
+        masked: k.key.slice(0, 10) + '…' + k.key.slice(-4),
+        ownerName: k.ownerId ? (nameMap[k.ownerId] || '(已删除)') : '(系统)',
+      })),
+      settings: store.getSettings(),
+      canAddKey: isAdmin || myAcc.length > 0,
+      stats: isAdmin ? {
+        userCount: users.listUsers().length,
+        accountCount: allAcc.length,
+        keyCount: allKeys.length,
+      } : null,
+    });
+    return true;
+  }
+
+  // ═══════════ 账号 ═══════════
+  if (pathname === '/api/accounts' && req.method === 'POST') {
+    const b = await body();
+    try {
+      const acc = store.addAccount({
+        name: b.name, cookie: b.cookie, yfdU: b.yfdU,
+        ownerId: isAdmin && b.ownerId ? b.ownerId : user.id,
+      });
+      log(`${user.username} 新增账号 ${acc.name}`);
       const r = await up.checkAccount(acc.cookie, store.getSettings().upstreamVersion);
       if (r.ok) {
-        store.updateAccount(acc.id, { status: 'ok', nickname: r.nickname, lastCheck: Date.now(), enabled: true });
+        store.updateAccount(acc.id, {
+          status: 'ok', nickname: r.nickname, lastCheck: Date.now(), enabled: true, failCount: 0,
+        });
       } else {
-        store.updateAccount(acc.id, { status: 'unknown', statusText: r.reason, lastCheck: Date.now() });
+        store.updateAccount(acc.id, {
+          status: 'unknown', statusText: r.reason, lastCheck: Date.now(),
+        });
       }
       sendJson(res, 200, { ok: true, account: store.getAccount(acc.id), check: r });
     } catch (e) {
@@ -105,83 +215,66 @@ async function handle(req, res, pathname, ctx) {
   const mAcc = /^\/api\/accounts\/([^/]+)$/.exec(pathname);
   if (mAcc) {
     const id = decodeURIComponent(mAcc[1]);
+    const acc = store.getAccount(id);
+    if (!acc) { sendJson(res, 404, { ok: false, error: '账号不存在' }); return true; }
+    if (!isAdmin && acc.ownerId !== user.id) {
+      sendJson(res, 403, { ok: false, error: '无权操作该账号' });
+      return true;
+    }
     if (req.method === 'PUT' || req.method === 'PATCH') {
-      const b = tryJson(await readBody(req)) || {};
-      // 只允许改这些字段
+      const b = await body();
       const patch = {};
       for (const k of ['name', 'cookie', 'yfdU', 'enabled', 'status', 'statusText', 'nickname']) {
         if (b[k] !== undefined) patch[k] = b[k];
       }
-      // 手动启用时清掉 invalid 状态与失败计数
-      if (patch.enabled === true) {
-        patch.status = 'unknown';
-        patch.failCount = 0;
-      }
+      if (patch.enabled === true) { patch.status = 'unknown'; patch.failCount = 0; }
       const a = store.updateAccount(id, patch);
-      if (!a) { sendJson(res, 404, { ok: false, error: '账号不存在' }); return true; }
-      log('更新账号 ' + a.name);
+      log(`${user.username} 更新账号 ${a.name}`);
       sendJson(res, 200, { ok: true, account: a });
       return true;
     }
     if (req.method === 'DELETE') {
-      const ok = store.removeAccount(id);
-      log('删除账号 ' + id + ' ' + (ok ? '成功' : '失败'));
-      sendJson(res, ok ? 200 : 404, { ok });
+      store.removeAccount(id);
+      log(`${user.username} 删除账号 ${acc.name}`);
+      sendJson(res, 200, { ok: true });
       return true;
     }
     if (req.method === 'GET') {
-      const a = store.getAccount(id);
-      if (!a) { sendJson(res, 404, { ok: false }); return true; }
-      sendJson(res, 200, { ok: true, account: a });
+      sendJson(res, 200, { ok: true, account: { ...acc, cookie: maskCookie(acc.cookie) } });
       return true;
     }
   }
 
-  // ── 单账号探测 ──
   const mCheck = /^\/api\/accounts\/([^/]+)\/check$/.exec(pathname);
   if (mCheck && req.method === 'POST') {
     const id = decodeURIComponent(mCheck[1]);
     const a = store.getAccount(id);
     if (!a) { sendJson(res, 404, { ok: false, error: '账号不存在' }); return true; }
+    if (!isAdmin && a.ownerId !== user.id) {
+      sendJson(res, 403, { ok: false, error: '无权操作该账号' });
+      return true;
+    }
     const r = await up.checkAccount(a.cookie, store.getSettings().upstreamVersion);
     store.updateAccount(id, r.ok
       ? { status: 'ok', statusText: '', nickname: r.nickname || a.nickname, lastCheck: Date.now(), failCount: 0, enabled: true }
       : { status: /401|未登录/i.test(r.reason) ? 'invalid' : 'unknown', statusText: r.reason, lastCheck: Date.now() });
-    log('探测账号 ' + a.name + ' -> ' + (r.ok ? 'OK' : r.reason));
+    log(`${user.username} 探测账号 ${a.name} -> ${r.ok ? 'OK' : r.reason}`);
     sendJson(res, 200, { ok: r.ok, reason: r.reason || '', nickname: r.nickname || '', account: store.getAccount(id) });
     return true;
   }
 
-  // ── 全量探测 ──
   if (pathname === '/api/accounts/check-all' && req.method === 'POST') {
     const results = await pool.checkAll();
     const ok = results.filter(r => r.ok).length;
-    log(`全量探测完成 ${ok}/${results.length}`);
+    log(`${user.username} 全量探测 ${ok}/${results.length}`);
     sendJson(res, 200, { ok: true, results });
     return true;
   }
 
-  // ── 设置 ──
-  if (pathname === '/api/settings' && req.method === 'GET') {
-    sendJson(res, 200, store.getSettings());
-    return true;
-  }
-  if (pathname === '/api/settings' && (req.method === 'PUT' || req.method === 'POST')) {
-    const b = tryJson(await readBody(req)) || {};
-    const allowed = ['strategy', 'maxFails', 'autoRetry', 'retryTimes', 'systemPromptMode',
-      'systemPrompt', 'toolCallEnabled', 'toolCallStart', 'toolCallEnd',
-      'upstreamVersion', 'timeoutMs', 'panelPassword', 'logKeep'];
-    const patch = {};
-    for (const k of allowed) if (b[k] !== undefined) patch[k] = b[k];
-    const s = store.updateSettings(patch);
-    log('更新设置: ' + Object.keys(patch).join(','));
-    sendJson(res, 200, { ok: true, settings: s });
-    return true;
-  }
-
-  // ── 密钥池 ──
+  // ═══════════ 密钥 ═══════════
   if (pathname === '/api/keys' && req.method === 'GET') {
-    const list = store.listKeys();
+    const all = store.listKeys();
+    const list = isAdmin ? all : all.filter(k => k.ownerId === user.id);
     sendJson(res, 200, {
       keys: list.map(k => ({ ...k, masked: k.key.slice(0, 10) + '…' + k.key.slice(-4) })),
       total: list.length,
@@ -189,56 +282,205 @@ async function handle(req, res, pathname, ctx) {
     });
     return true;
   }
+
   if (pathname === '/api/keys' && req.method === 'POST') {
-    const b = tryJson(await readBody(req)) || {};
+    // 普通用户必须先有小猿账号
+    if (!isAdmin) {
+      const myAcc = store.listAccounts().filter(a => a.ownerId === user.id);
+      if (!myAcc.length) {
+        sendJson(res, 403, {
+          ok: false,
+          error: '请先添加至少一个小猿口算账号，才能创建 API 密钥',
+          code: 'need_account',
+        });
+        return true;
+      }
+    }
+    const b = await body();
     try {
       const k = store.addKey({
         name: b.name,
         key: b.key ? String(b.key).trim() : store.genApiKey(),
         note: b.note,
+        ownerId: isAdmin && b.ownerId ? b.ownerId : user.id,
         enabled: b.enabled !== false,
       });
-      log('新增密钥 ' + k.name);
+      log(`${user.username} 新增密钥 ${k.name}`);
       sendJson(res, 200, { ok: true, key: k });
     } catch (e) {
       sendJson(res, 400, { ok: false, error: e.message });
     }
     return true;
   }
+
   if (pathname === '/api/keys/generate' && req.method === 'POST') {
     sendJson(res, 200, { ok: true, key: store.genApiKey() });
     return true;
   }
+
   const mKey = /^\/api\/keys\/([^/]+)$/.exec(pathname);
   if (mKey) {
     const id = decodeURIComponent(mKey[1]);
+    const k = store.getKey(id);
+    if (!k) { sendJson(res, 404, { ok: false, error: '密钥不存在' }); return true; }
+    if (!isAdmin && k.ownerId !== user.id) {
+      sendJson(res, 403, { ok: false, error: '无权操作该密钥' });
+      return true;
+    }
     if (req.method === 'PUT' || req.method === 'PATCH') {
-      const b = tryJson(await readBody(req)) || {};
+      const b = await body();
       const patch = {};
       for (const f of ['name', 'note', 'enabled']) if (b[f] !== undefined) patch[f] = b[f];
-      const k = store.updateKey(id, patch);
-      if (!k) { sendJson(res, 404, { ok: false, error: '密钥不存在' }); return true; }
-      log('更新密钥 ' + k.name);
-      sendJson(res, 200, { ok: true, key: k });
+      const nk = store.updateKey(id, patch);
+      log(`${user.username} 更新密钥 ${nk.name}`);
+      sendJson(res, 200, { ok: true, key: nk });
       return true;
     }
     if (req.method === 'DELETE') {
-      const ok = store.removeKey(id);
-      log('删除密钥 ' + id + ' ' + (ok ? '成功' : '失败'));
-      sendJson(res, ok ? 200 : 404, { ok });
+      store.removeKey(id);
+      log(`${user.username} 删除密钥 ${k.name}`);
+      sendJson(res, 200, { ok: true });
       return true;
     }
   }
 
-  // ── 日志 ──
+  // ═══════════ 用户管理（仅管理员）═══════════
+  if (pathname === '/api/users' && req.method === 'GET') {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    sendJson(res, 200, { ok: true, users: users.listUsers() });
+    return true;
+  }
+
+  const mUser = /^\/api\/users\/([^/]+)$/.exec(pathname);
+  if (mUser) {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    const id = decodeURIComponent(mUser[1]);
+    if (req.method === 'PUT' || req.method === 'PATCH') {
+      const b = await body();
+      const u = users.updateUser(id, b);
+      if (!u) { sendJson(res, 404, { ok: false, error: '用户不存在' }); return true; }
+      log(`${user.username} 更新用户 ${u.username}`);
+      sendJson(res, 200, { ok: true, user: { id: u.id, username: u.username, role: u.role, enabled: u.enabled } });
+      return true;
+    }
+    if (req.method === 'DELETE') {
+      try {
+        users.removeUser(id);
+        log(`${user.username} 删除用户 ${id}`);
+        sendJson(res, 200, { ok: true });
+      } catch (e) {
+        sendJson(res, 400, { ok: false, error: e.message });
+      }
+      return true;
+    }
+  }
+
+  // 改自己的密码
+  if (pathname === '/api/auth/password' && req.method === 'POST') {
+    const b = await body();
+    try {
+      users.changePassword(user.id, b.oldPassword, b.newPassword);
+      log(`${user.username} 修改密码`);
+      sendJson(res, 200, { ok: true });
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message });
+    }
+    return true;
+  }
+
+  // ═══════════ 设置（管理员可改全局）═══════════
+  if (pathname === '/api/settings' && req.method === 'GET') {
+    sendJson(res, 200, store.getSettings());
+    return true;
+  }
+  if (pathname === '/api/settings' && (req.method === 'PUT' || req.method === 'POST')) {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    const b = await body();
+    const allowed = ['strategy', 'maxFails', 'autoRetry', 'retryTimes', 'systemPromptMode',
+      'systemPrompt', 'toolCallEnabled', 'toolCallStart', 'toolCallEnd',
+      'upstreamVersion', 'timeoutMs', 'panelPassword', 'logKeep'];
+    const patch = {};
+    for (const k of allowed) if (b[k] !== undefined) patch[k] = b[k];
+    const s = store.updateSettings(patch);
+    log(`${user.username} 更新设置: ${Object.keys(patch).join(',')}`);
+    sendJson(res, 200, { ok: true, settings: s });
+    return true;
+  }
+
+  // ═══════════ 日志 ═══════════
   if (pathname === '/api/logs' && req.method === 'GET') {
     sendJson(res, 200, { logs });
     return true;
   }
 
-  // ── 测试对话（面板里点一下就能验证）──
+  // ═══════════ 小猿账号登录（三种方式）═══════════
+  // POST /api/leo/sms     {phone}              发验证码
+  if (pathname === '/api/leo/sms' && req.method === 'POST') {
+    const b = await body();
+    const r = await leoLogin.sendSmsCode(b.phone);
+    log(`${user.username} 发验证码 ${String(b.phone || '').slice(0, 3)}****${String(b.phone || '').slice(-4)} -> ${r.ok ? 'OK' : r.reason}`);
+    sendJson(res, r.ok ? 200 : 400, r);
+    return true;
+  }
+
+  // POST /api/leo/login   {mode, phone, code|password|cookie, name}
+  if (pathname === '/api/leo/login' && req.method === 'POST') {
+    const b = await body();
+    const mode = String(b.mode || 'sms');
+    let r;
+    if (mode === 'sms') {
+      r = await leoLogin.loginBySms(b.phone, b.code);
+    } else if (mode === 'password') {
+      r = await leoLogin.loginByPassword(b.phone, b.password);
+    } else if (mode === 'cookie') {
+      r = await leoLogin.loginByCookie(b.cookie);
+    } else {
+      sendJson(res, 400, { ok: false, error: 'mode 只能是 sms / password / cookie' });
+      return true;
+    }
+
+    if (!r.ok) {
+      log(`${user.username} 登录失败(${mode}): ${r.reason}`);
+      sendJson(res, 400, r);
+      return true;
+    }
+
+    // 登录成功 → 直接入库
+    try {
+      const acc = store.addAccount({
+        name: b.name || (r.nickname || (mode === 'sms' || mode === 'password' ? b.phone : '导入账号')),
+        cookie: r.cookie,
+        yfdU: r.yfdU,
+        ownerId: isAdmin && b.ownerId ? b.ownerId : user.id,
+      });
+      store.updateAccount(acc.id, {
+        status: 'ok', nickname: r.nickname || '',
+        userId: r.userId || '', lastCheck: Date.now(), enabled: true, failCount: 0,
+      });
+      log(`${user.username} ${r.how}成功 → 账号 ${acc.name}${r.chainFilled ? '（已补设备链）' : ''}`);
+      sendJson(res, 200, {
+        ok: true, account: store.getAccount(acc.id),
+        nickname: r.nickname, chainFilled: r.chainFilled, how: r.how,
+      });
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message });
+    }
+    return true;
+  }
+
+  // GET /api/leo/chains  设备链状态
+  if (pathname === '/api/leo/chains' && req.method === 'GET') {
+    const list = leoLogin.loadChains();
+    sendJson(res, 200, {
+      ok: true, count: list.length,
+      sample: list.slice(0, 3).map(c => ({ label: c.label, deviceId: c.deviceId })),
+    });
+    return true;
+  }
+
+  // ═══════════ 测试对话 ═══════════
   if (pathname === '/api/test' && req.method === 'POST') {
-    const b = tryJson(await readBody(req)) || {};
+    const b = await body();
     const text = String(b.text || '你好').slice(0, 2000);
     const r = await pool.run(acc => up.chat(acc.cookie, {
       userInput: text,
@@ -259,4 +501,4 @@ async function handle(req, res, pathname, ctx) {
   return false;
 }
 
-module.exports = { handle, checkPanel };
+module.exports = { handle };

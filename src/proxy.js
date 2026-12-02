@@ -7,6 +7,7 @@ const pool = require('./pool');
 const up = require('./upstream');
 const tc = require('./toolcall');
 const panel = require('./panel');
+const users = require('./users');
 
 const PORT = parseInt(process.env.PORT || '8790', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -55,31 +56,88 @@ function readBody(req) {
 
 function tryJson(s) { try { return JSON.parse(s); } catch { return null; } }
 
-/** 校验 Bearer key。密钥池为空时不校验（本机自用方便）。 */
+/** 校验 Bearer key。密钥池为空时不校验（本机自用方便）。
+ *  也接受面板登录会话 token，方便面板内直接调。 */
 function checkApiKey(req) {
   const keys = store.listKeys().filter(k => k.enabled);
-  if (!keys.length) return true;
   const h = (req.headers['authorization'] || '').trim();
   const m = /^Bearer\s+(.+)$/i.exec(h);
-  if (!m) return false;
-  const hit = store.verifyKey(m[1].trim());
-  if (hit) store.touchKey(hit.id);
-  return !!hit;
+  const tok = m ? m[1].trim() : '';
+
+  // 空池：放行
+  if (!keys.length) return true;
+  if (!tok) return false;
+
+  // 先试 API 密钥
+  const hit = store.verifyKey(tok);
+  if (hit) { store.touchKey(hit.id); return true; }
+
+  // 再试面板会话
+  if (users.getSession(tok)) return true;
+
+  return false;
 }
 
 // ─────── 组装 userInput：system 提示词 + tool 协议 + 历史 ───────
+//
+// ⚠ 关键：工具往返历史必须完整保留，否则模型看不到自己调用过什么，
+//   会误判任务已完成并反问用户（表现为「2 轮工具就停」）。
+//   要处理三种特殊消息：
+//     assistant + tool_calls  → content 可能为 null，但有调用意图
+//     tool                    → 工具执行结果，要标明是哪个工具的返回
+//     assistant               → 普通回复
+function textOf(m) {
+  if (typeof m.content === 'string') return m.content;
+  if (Array.isArray(m.content)) {
+    return m.content.map(p => (typeof p === 'string' ? p : (p && p.text) || '')).join('');
+  }
+  return '';
+}
+
 function buildUserInput(body) {
   const s = store.getSettings();
   const msgs = Array.isArray(body.messages) ? body.messages : [];
 
   const sysTexts = [];
   const turns = [];
+  // 工具名映射：tool_call_id → 函数名，用于给 tool 结果标注来源
+  const callName = {};
+
   for (const m of msgs) {
-    const text = typeof m.content === 'string' ? m.content
-      : Array.isArray(m.content) ? m.content.map(p => p.text || '').join('') : '';
+    const text = textOf(m);
+    const role = m.role;
+
+    if (role === 'system') {
+      if (text) sysTexts.push(text);
+      continue;
+    }
+
+    // assistant 带 tool_calls：即便 content 为空也必须保留调用痕迹
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) {
+      const calls = m.tool_calls.map(c => {
+        const fn = (c && c.function) || {};
+        if (c && c.id) callName[c.id] = fn.name || '?';
+        let args = fn.arguments;
+        if (typeof args !== 'string') {
+          try { args = JSON.stringify(args || {}); } catch { args = '{}'; }
+        }
+        return `→ 调用工具 ${fn.name || '?'}(${args || '{}'})`;
+      });
+      const head = text ? '助手：' + text + '\n' : '';
+      turns.push({ role: 'assistant', content: head + calls.join('\n') });
+      continue;
+    }
+
+    // tool 结果：标注是哪个工具返回的
+    if (role === 'tool') {
+      const nm = callName[m.tool_call_id] || m.name || '工具';
+      const body = text || '(空结果)';
+      turns.push({ role: 'tool', content: `【${nm} 的执行结果】\n${body}` });
+      continue;
+    }
+
     if (!text) continue;
-    if (m.role === 'system') sysTexts.push(text);
-    else turns.push({ role: m.role, content: text });
+    turns.push({ role, content: text });
   }
 
   let finalSys = sysTexts.slice();
@@ -88,30 +146,252 @@ function buildUserInput(body) {
 
   const tools = tc.normalizeTools(body);
   const toolPrompt = tools.length ? tc.buildToolPrompt(tools) : '';
+  const wantThink = !!(body.thinking || body.reasoning_effort || body.enable_thinking);
+  const thinkPrompt = wantThink ? buildThinkPrompt() : '';
 
   const parts = [];
   if (finalSys.length) parts.push('[系统指令]\n' + finalSys.join('\n'));
-  if (toolPrompt) parts.push(toolPrompt);
+  if (thinkPrompt) parts.push(thinkPrompt);
+  // ⚠ 工具提示必须拼在用户问题【之后】：前置会被小猿当注入识破，
+  //   后置则被当作"用户自己提的格式要求"，能正常触发（实测结论）。
+  const tailHint = toolPrompt || '';
 
-  if (turns.length <= 1) {
+  // 只有一轮用户消息且无工具历史 → 直接发，最干净
+  const hasToolHistory = turns.some(t => t.role === 'tool' || /→ 调用工具/.test(t.content || ''));
+  if (turns.length <= 1 && !hasToolHistory) {
     parts.push(turns[0] ? turns[0].content : '');
+    if (tailHint) parts.push(tailHint);
   } else {
     const lines = [];
     for (const t of turns) {
-      lines.push((t.role === 'user' ? '用户：' : t.role === 'assistant' ? '助手：' : t.role + '：') + t.content);
+      const prefix = t.role === 'user' ? '用户：'
+        : t.role === 'assistant' ? '助手：'
+          : t.role === 'tool' ? '' : t.role + '：';
+      lines.push(prefix + t.content);
     }
     lines.push('助手：');
-    parts.push(lines.join('\n'));
+    parts.push(lines.join('\n\n'));
+    if (tailHint) parts.push(tailHint);
   }
 
-  return { userInput: parts.filter(Boolean).join('\n\n'), tools };
+  return { userInput: parts.filter(Boolean).join('\n\n'), tools, wantThink, hasToolHistory };
+}
+
+// ─────── 图片上传处理 ───────
+/** 极简 multipart/form-data 解析：取第一个文件字段。 */
+function parseMultipart(buf, boundary) {
+  const delim = Buffer.from('--' + boundary);
+  const parts = [];
+  let pos = 0;
+  while (true) {
+    const start = buf.indexOf(delim, pos);
+    if (start < 0) break;
+    const after = start + delim.length;
+    if (buf.slice(after, after + 2).toString() === '--') break;   // 结束
+    // 跳过 CRLF
+    let p = after;
+    if (buf[p] === 0x0d && buf[p + 1] === 0x0a) p += 2;
+    const headEnd = buf.indexOf('\r\n\r\n', p);
+    if (headEnd < 0) break;
+    const head = buf.slice(p, headEnd).toString('utf8');
+    const bodyStart = headEnd + 4;
+    const next = buf.indexOf(delim, bodyStart);
+    if (next < 0) break;
+    // 去掉尾部 CRLF
+    let bodyEnd = next;
+    if (buf[bodyEnd - 2] === 0x0d && buf[bodyEnd - 1] === 0x0a) bodyEnd -= 2;
+    const body = buf.slice(bodyStart, bodyEnd);
+    const nameM = /name="([^"]*)"/i.exec(head);
+    const fileM = /filename="([^"]*)"/i.exec(head);
+    const typeM = /Content-Type:\s*([^\r\n]+)/i.exec(head);
+    parts.push({
+      name: nameM ? nameM[1] : '',
+      filename: fileM ? fileM[1] : '',
+      contentType: typeM ? typeM[1].trim() : '',
+      data: body,
+    });
+    pos = next;
+  }
+  return parts;
+}
+
+/** 读原始请求体为 Buffer（图片可能几 MB）。 */
+function readRawBody(req, limit = 20 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', c => {
+      size += c.length;
+      if (size > limit) { reject(new Error('文件过大（上限 20MB）')); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
+}
+
+async function handleImageUpload(req, res) {
+  const ctype = req.headers['content-type'] || '';
+  const m = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(ctype);
+  if (!m) {
+    return sendJson(res, 400, {
+      error: { message: '需要 multipart/form-data，字段名 file', type: 'invalid_request_error' },
+    });
+  }
+  const boundary = (m[1] || m[2]).trim();
+
+  let raw;
+  try {
+    raw = await readRawBody(req);
+  } catch (e) {
+    return sendJson(res, 413, { error: { message: e.message, type: 'invalid_request_error' } });
+  }
+
+  const parts = parseMultipart(raw, boundary);
+  // 兼容多种字段名
+  const file = parts.find(p => p.filename && ['file', 'image', 'imageFile', 'img'].includes(p.name))
+    || parts.find(p => p.filename);
+  if (!file) {
+    return sendJson(res, 400, {
+      error: { message: '没有找到文件字段（用 file / image / imageFile）', type: 'invalid_request_error' },
+    });
+  }
+
+  const s = store.getSettings();
+  if (!pool.available().length) {
+    return sendJson(res, 503, { error: { message: '号池没有可用账号', type: 'no_account' } });
+  }
+
+  const r = await pool.run(acc => up.uploadImage(acc.cookie, file.data, {
+    filename: file.filename || 'file.jpg',
+    contentType: file.contentType || 'image/jpeg',
+    version: s.upstreamVersion,
+    timeoutMs: 60000,
+  }));
+
+  if (!r.ok) {
+    log(`图片上传失败 tried=${r.tried} reason=${r.lastReason}`);
+    return sendJson(res, 502, {
+      error: { message: r.lastReason || '上传失败', type: 'upstream_error' },
+    });
+  }
+
+  log(`图片上传成功 acc=${r.account.name} size=${file.data.length}B url=${r.result.url}`);
+  return sendJson(res, 200, {
+    ok: true,
+    url: r.result.url,
+    spam: r.result.spam,
+    size: file.data.length,
+    filename: file.filename,
+    // 顺手给出可用的 Markdown / 对话提示
+    markdown: `![image](${r.result.url})`,
+    hint: '该 URL 可直接放进 messages 的 content 里；小猿对话侧暂不支持读图，仅能做存储与转发。',
+  });
+}
+
+// ─────── think（推理）支持 ───────
+// 实测结论（2026-12-02）：小猿 SSE 有 REASONING_CONTENT=24 帧类型，
+// 但该产品/账号默认不下发，且 thinkingType / modelType / deepThinking 等
+// 开关全部无效（9 种组合实测 type24=0）。
+// 因此采用【提示词方案】：让模型把推理写进 <thinking> 标签，服务端拆出来
+// 转成 OpenAI 的 reasoning_content 字段（DeepSeek / vLLM 兼容格式）。
+
+const THINK_OPEN = '<thinking>';
+const THINK_CLOSE = '</thinking>';
+
+/** 生成 think 提示词 */
+function buildThinkPrompt() {
+  return [
+    '在回答前，先把你的推理过程写进 <thinking> 和 </thinking> 标签内。',
+    '格式：',
+    THINK_OPEN,
+    '（这里写你的分析、推导、验算过程）',
+    THINK_CLOSE,
+    '（这里写最终给用户的答案）',
+    '要求：thinking 里写完整推理，标签外只写最终答案，不要重复。',
+  ].join('\n');
+}
+
+/**
+ * 流式 think 解析器。
+ * 把 <thinking>...</thinking> 内的内容路由到 reasoning，其余路由到 content。
+ */
+class ThinkParser {
+  constructor(enabled) {
+    this.enabled = !!enabled;
+    this.buf = '';
+    this.inThink = false;
+    this.sawTag = false;
+  }
+
+  _holdLen() {
+    // 保留可能是标签前缀的尾巴
+    const tags = [THINK_OPEN, THINK_CLOSE];
+    const max = Math.min(10, this.buf.length);
+    for (let n = max; n > 0; n--) {
+      const tail = this.buf.slice(this.buf.length - n);
+      if (tags.some(t => t.startsWith(tail))) return n;
+    }
+    return 0;
+  }
+
+  feed(delta) {
+    if (!this.enabled) return { reasoning: '', content: delta };
+    this.buf += delta;
+    let reasoning = '';
+    let content = '';
+
+    for (;;) {
+      if (!this.inThink) {
+        const i = this.buf.indexOf(THINK_OPEN);
+        if (i < 0) break;
+        content += this.buf.slice(0, i);
+        this.buf = this.buf.slice(i + THINK_OPEN.length);
+        this.inThink = true;
+        this.sawTag = true;
+      } else {
+        const i = this.buf.indexOf(THINK_CLOSE);
+        if (i < 0) break;
+        reasoning += this.buf.slice(0, i);
+        this.buf = this.buf.slice(i + THINK_CLOSE.length);
+        this.inThink = false;
+      }
+    }
+
+    // 未闭合时安全吐出（留标签前缀）
+    const hold = this._holdLen();
+    const safe = this.buf.length > hold ? this.buf.slice(0, this.buf.length - hold) : '';
+    this.buf = this.buf.slice(this.buf.length - hold);
+    if (this.inThink) reasoning += safe;
+    else content += safe;
+
+    return { reasoning, content };
+  }
+
+  end() {
+    const rest = this.buf;
+    this.buf = '';
+    if (!this.enabled) return { reasoning: '', content: rest };
+    return this.inThink ? { reasoning: rest, content: '' } : { reasoning: '', content: rest };
+  }
+}
+
+/** 非流式：一次性拆 think */
+function splitThink(text) {
+  const reasoning = [];
+  let content = String(text || '');
+  const re = /<thinking>([\s\S]*?)<\/thinking>/g;
+  let m;
+  while ((m = re.exec(content)) !== null) reasoning.push(m[1]);
+  content = content.replace(re, '').trim();
+  return { reasoning: reasoning.join('\n').trim(), content };
 }
 
 // ─────── 核心对话 ───────
 async function handleChat(req, res, body) {
   const model = body.model || 'deepseek-r1';
   const stream = body.stream === true;
-  const { userInput } = buildUserInput(body);
+  const { userInput, wantThink } = buildUserInput(body);
 
   if (!userInput) {
     return sendJson(res, 400, { error: { message: 'messages 里没有可用内容', type: 'invalid_request_error' } });
@@ -124,6 +404,7 @@ async function handleChat(req, res, body) {
   const id = 'chatcmpl-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const created = Math.floor(Date.now() / 1000);
 
+  // ─────────── 非流式 ───────────
   if (!stream) {
     const r = await pool.run(acc => up.chat(acc.cookie, {
       userInput, version: s.upstreamVersion, timeoutMs: s.timeoutMs,
@@ -134,34 +415,43 @@ async function handleChat(req, res, body) {
       return sendJson(res, 502, { error: { message: r.lastReason || '全部账号失败', type: 'upstream_error' } });
     }
 
+    // think 先拆，再拆 tool call（think 里可能有 JSON，先剥离避免误判）
+    let text = r.result.text;
+    let reasoning = '';
+    // 无论是否开启 think 都剥离标签：模型会自发输出，不剥会漏进正文
+    const t0 = splitThink(text);
+    reasoning = t0.reasoning;
+    text = t0.content;
+    if (!wantThink) reasoning = '';   // 没开就丢弃推理，只要正文
+
     const parser = new tc.ToolCallParser();
-    const fed = parser.feed(r.result.text);
+    const fed = parser.feed(text);
     const tail = parser.end();
     const plain = (fed.text + tail.text).trim();
     const calls = parser.calls;
 
-    log(`chat ok acc=${r.account.name} len=${r.result.text.length} tools=${calls.length}`);
+    log(`chat ok acc=${r.account.name} len=${text.length} tools=${calls.length} think=${reasoning.length}`);
 
-    if (calls.length) {
-      return sendJson(res, 200, {
-        id, object: 'chat.completion', created, model,
-        choices: [{
-          index: 0,
-          message: { role: 'assistant', content: plain || null, tool_calls: tc.toOpenAIToolCalls(calls) },
-          finish_reason: 'tool_calls',
-        }],
-        usage: { prompt_tokens: userInput.length, completion_tokens: r.result.text.length, total_tokens: userInput.length + r.result.text.length },
-      });
-    }
+    const message = { role: 'assistant', content: plain || null };
+    if (reasoning) message.reasoning_content = reasoning;
+    if (calls.length) message.tool_calls = tc.toOpenAIToolCalls(calls);
 
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
-      choices: [{ index: 0, message: { role: 'assistant', content: plain }, finish_reason: 'stop' }],
-      usage: { prompt_tokens: userInput.length, completion_tokens: r.result.text.length, total_tokens: userInput.length + r.result.text.length },
+      choices: [{
+        index: 0,
+        message,
+        finish_reason: calls.length ? 'tool_calls' : 'stop',
+      }],
+      usage: {
+        prompt_tokens: userInput.length,
+        completion_tokens: text.length,
+        total_tokens: userInput.length + text.length,
+      },
     });
   }
 
-  // 流式
+  // ─────────── 流式 ───────────
   res.writeHead(200, {
     'Content-Type': 'text/event-stream; charset=utf-8',
     'Cache-Control': 'no-cache, no-transform',
@@ -174,33 +464,79 @@ async function handleChat(req, res, body) {
   const write = o => { if (!closed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
   const finish = reason => {
     if (closed) return;
-    write({ id, object: 'chat.completion.chunk', created, model,
-      choices: [{ index: 0, delta: {}, finish_reason: reason || 'stop' }] });
+    write({
+      id, object: 'chat.completion.chunk', created, model,
+      choices: [{ index: 0, delta: {}, finish_reason: reason || 'stop' }],
+    });
     res.write('data: [DONE]\n\n');
-    closed = true; res.end();
+    closed = true;
+    res.end();
   };
+  const chunk = delta => write({
+    id, object: 'chat.completion.chunk', created, model,
+    choices: [{ index: 0, delta, finish_reason: null }],
+  });
 
-  write({ id, object: 'chat.completion.chunk', created, model,
-    choices: [{ index: 0, delta: { role: 'assistant', content: '' }, finish_reason: null }] });
+  chunk({ role: 'assistant', content: '' });
   req.on('close', () => { closed = true; });
 
-  const parser = new tc.ToolCallParser();
+  const think = new ThinkParser(wantThink);
+  const toolP = new tc.ToolCallParser();
   let toolIdx = 0;
+
+  // 兜底：即使没开 think，模型也可能自发输出 <thinking>。
+  // 用一个 always-on 的剥离器，但只在检测到标签时才生效，避免影响正常文本。
+  let strayBuf = '';
+  const stripStray = text => {
+    if (wantThink) return text;              // 已开 think，由 ThinkParser 处理
+    strayBuf += text;
+    // 没出现标签前缀就不动
+    if (!strayBuf.includes('<') ) {
+      const out = strayBuf; strayBuf = ''; return out;
+    }
+    // 完整标签直接删掉
+    strayBuf = strayBuf.replace(/<thinking>[\s\S]*?<\/thinking>/g, '');
+    // 处理未闭合
+    const i = strayBuf.indexOf('<thinking>');
+    if (i >= 0) {
+      // 未闭合且后面没有 </thinking>：先把标签前的吐出去，其余暂存
+      const before = strayBuf.slice(0, i);
+      strayBuf = strayBuf.slice(i);
+      return before;
+    }
+    // 检查尾巴是不是标签前缀
+    const max = Math.min(9, strayBuf.length);
+    for (let n = max; n > 0; n--) {
+      const tail = strayBuf.slice(strayBuf.length - n);
+      if ('<thinking>'.startsWith(tail) || '</thinking>'.startsWith(tail)) {
+        const out = strayBuf.slice(0, strayBuf.length - n);
+        strayBuf = strayBuf.slice(strayBuf.length - n);
+        return out;
+      }
+    }
+    const out = strayBuf; strayBuf = ''; return out;
+  };
+
+  // 文本先过 think，再过 toolcall
+  const emitText = text => {
+    if (!text) return;
+    const clean = stripStray(text);
+    if (!clean) return;
+    const p = toolP.feed(clean);
+    if (p.text) chunk({ content: p.text });
+    for (const c of p.calls) {
+      chunk({ tool_calls: tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ })) });
+    }
+  };
 
   const r = await pool.run(acc => up.chat(acc.cookie, {
     userInput, version: s.upstreamVersion, timeoutMs: s.timeoutMs,
     onDelta: d => {
       if (closed) return;
-      const p = parser.feed(d);
-      if (p.text) {
-        write({ id, object: 'chat.completion.chunk', created, model,
-          choices: [{ index: 0, delta: { content: p.text }, finish_reason: null }] });
-      }
-      for (const c of p.calls) {
-        const calls = tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ }));
-        write({ id, object: 'chat.completion.chunk', created, model,
-          choices: [{ index: 0, delta: { tool_calls: calls }, finish_reason: null }] });
-      }
+      if (!wantThink) { emitText(d); return; }
+      const t = think.feed(d);
+      if (t.reasoning) chunk({ reasoning_content: t.reasoning });
+      if (t.content) emitText(t.content);
     },
   }));
 
@@ -212,19 +548,20 @@ async function handleChat(req, res, body) {
     return finish('stop');
   }
 
-  const tail = parser.end();
-  if (tail.text) {
-    write({ id, object: 'chat.completion.chunk', created, model,
-      choices: [{ index: 0, delta: { content: tail.text }, finish_reason: null }] });
+  // 收尾：先把 think 残留吐完
+  if (wantThink) {
+    const t = think.end();
+    if (t.reasoning) chunk({ reasoning_content: t.reasoning });
+    if (t.content) emitText(t.content);
   }
+  const tail = toolP.end();
+  if (tail.text) chunk({ content: tail.text });
   for (const c of tail.calls) {
-    const calls = tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ }));
-    write({ id, object: 'chat.completion.chunk', created, model,
-      choices: [{ index: 0, delta: { tool_calls: calls }, finish_reason: null }] });
+    chunk({ tool_calls: tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ })) });
   }
 
-  log(`chat stream ok acc=${r.account.name} len=${r.result.text.length}`);
-  finish(parser.calls.length ? 'tool_calls' : 'stop');
+  log(`chat stream ok acc=${r.account.name} len=${r.result.text.length} tools=${toolP.calls.length} think=${wantThink}`);
+  finish(toolP.calls.length ? 'tool_calls' : 'stop');
 }
 
 // ─────── 路由 ───────
@@ -268,6 +605,14 @@ const server = http.createServer(async (req, res) => {
       return await handleChat(req, res, tryJson(raw) || {});
     }
 
+    // ── 图片上传（OpenAI 兼容 files 风格）──
+    // POST /v1/images/upload  multipart: file=<file>
+    // 返回 { url, spam }
+    if ((path === '/v1/images/upload' || path === '/images/upload') && req.method === 'POST') {
+      if (!checkApiKey(req)) return sendJson(res, 401, { error: { message: 'Invalid API key' } });
+      return await handleImageUpload(req, res);
+    }
+
     return sendJson(res, 404, { error: { message: 'Not found: ' + path } });
   } catch (e) {
     log('ERROR ' + ((e && e.stack) || e));
@@ -282,14 +627,25 @@ server.timeout = 0;
 server.keepAliveTimeout = 75000;
 
 server.listen(PORT, HOST, () => {
+  // 初始化管理员
+  const admUser = process.env.ADMIN_USER || 'sxd';
+  const admPwd = process.env.ADMIN_PASS || 'REDACTED_ADMIN_PASSWORD';
+  try {
+    const created = users.ensureAdmin(admUser, admPwd);
+    if (created) log(`已初始化管理员 ${created.username}`);
+  } catch (e) {
+    log('管理员初始化失败: ' + e.message);
+  }
+
   log('════════════════════════════════════════════');
   log('小猿 AI 号池反代已启动');
-  log('  API Base : http://127.0.0.1:' + PORT + '/v1');
-  log('  面板     : http://127.0.0.1:' + PORT + '/panel');
+  log('  面板     : http://' + HOST + ':' + PORT + '/panel');
+  log('  API Base : http://' + HOST + ':' + PORT + '/v1');
   log('  上游     : ' + up.HOST);
   const sum = pool.summary();
   log('  号池     : ' + sum.total + ' 个（启用 ' + sum.enabled + '，正常 ' + sum.ok + '）');
-  log('  策略     : ' + sum.strategy);
+  log('  用户     : ' + users.listUsers().length + ' 个（管理员 ' + users.countAdmins() + '）');
+  log('  签名     : ' + (up.getSigner() ? '已加载（图片上传可用）' : '⚠ 未加载（图片上传会 417）'));
   log('════════════════════════════════════════════');
 });
 

@@ -53,6 +53,7 @@ function norm(a) {
     name: String(a.name || '未命名'),
     cookie,
     yfdU: String(a.yfdU || extractYfdU(cookie)),
+    ownerId: String(a.ownerId || ''),
     enabled: a.enabled !== false,
     status: String(a.status || 'unknown'),   // ok|invalid|unknown
     statusText: String(a.statusText || ''),
@@ -106,6 +107,7 @@ function normKey(k) {
     id: String(k.id || ('key_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6))),
     name: String(k.name || '密钥'),
     key,
+    ownerId: String(k.ownerId || ''),
     enabled: k.enabled !== false,
     note: String(k.note || ''),
     createdAt: Number(k.createdAt || Date.now()),
@@ -140,9 +142,9 @@ module.exports = {
   DEFAULT_SETTINGS, STORE_PATH, load, persist, norm, genId, extractYfdU,
   listAccounts: () => load().accounts.slice(),
   getAccount: id => load().accounts.find(a => a.id === id) || null,
-  addAccount({ name, cookie, yfdU }) {
+  addAccount({ name, cookie, yfdU, ownerId }) {
     const s = load();
-    const acc = norm({ id: genId(), name: name || ('账号' + (s.accounts.length + 1)), cookie, yfdU, status: 'unknown', createdAt: Date.now() });
+    const acc = norm({ id: genId(), name: name || ('账号' + (s.accounts.length + 1)), cookie, yfdU, ownerId, status: 'unknown', createdAt: Date.now() });
     if (!acc) throw new Error('cookie 不能为空');
     s.accounts.push(acc); persist(); return acc;
   },
@@ -190,13 +192,13 @@ module.exports = {
   // ─────────── 密钥池 ───────────
   listKeys: () => load().keys.slice(),
   getKey: id => load().keys.find(k => k.id === id) || null,
-  addKey({ name, key, note, enabled }) {
+  addKey({ name, key, note, enabled, ownerId }) {
     const s = load();
     const k = normKey({
       id: 'key_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       name: name || ('密钥' + (s.keys.length + 1)),
       key: key || genApiKey(),
-      note, enabled: enabled !== false, createdAt: Date.now(),
+      note, ownerId, enabled: enabled !== false, createdAt: Date.now(),
     });
     if (!k) throw new Error('密钥内容不能为空');
     if (s.keys.some(x => x.key === k.key)) throw new Error('该密钥已存在');

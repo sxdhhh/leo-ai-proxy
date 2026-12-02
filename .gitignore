@@ -31,3 +31,14 @@ Thumbs.db
 # 编辑器
 .vscode/
 .idea/
+
+# 测试脚本与数据备份（含 cookie，绝不入库）
+data/*.bak
+data/store.json*
+data/findword.py
+data/fix_prompt.py
+data/think*.sh
+data/img*.sh
+data/full.sh
+data/usertest.sh
+data/multiturn.sh
