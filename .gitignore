@@ -1,0 +1,33 @@
+# 依赖
+node_modules/
+npm-debug.log*
+
+# 运行时数据（含账号 cookie 与密钥，绝不入库）
+data/store.json
+data/store.json.tmp
+data/cookie_test.txt
+data/t[0-9]*.sh
+data/probe*.sh
+data/len.sh
+data/freq.sh
+data/rate*.sh
+data/keytest.sh
+data/final.sh
+data/*.log
+logs/
+.run.pid
+
+# 但提示词模板是源码资产，必须入库
+!data/prompt-strict.txt
+
+# 逆向产物（体积大，按需自行拉取）
+analysis/
+
+# 系统
+.DS_Store
+Thumbs.db
+*.swp
+
+# 编辑器
+.vscode/
+.idea/

@@ -1,0 +1,19 @@
+[Unit]
+Description=Leo AI (Yuanfudao) OpenAI-compatible pool proxy
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/leo-ai-proxy
+Environment=PORT=8790
+Environment=HOST=0.0.0.0
+ExecStart=/usr/bin/node /root/leo-ai-proxy/src/proxy.js
+Restart=always
+RestartSec=5
+StandardOutput=append:/var/log/leo-ai-proxy.log
+StandardError=append:/var/log/leo-ai-proxy.log
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

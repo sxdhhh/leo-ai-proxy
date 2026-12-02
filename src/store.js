@@ -1,0 +1,235 @@
+'use strict';
+// 持久化：账号池 + 设置。单文件 data/store.json，原子写，权限 0600。
+const fs = require('node:fs');
+const path = require('node:path');
+
+const DATA_DIR = path.join(__dirname, '..', 'data');
+const STORE_PATH = path.join(DATA_DIR, 'store.json');
+
+const DEFAULT_SETTINGS = {
+  strategy: 'round_robin',      // round_robin | least_used | random | sticky
+  maxFails: 3,
+  autoRetry: true,
+  retryTimes: 3,
+  systemPromptMode: 'off',      // off | replace | append
+  systemPrompt: '',
+  toolCallEnabled: true,
+  toolCallStart: '<<<TOOL_CALL>>>',
+  toolCallEnd: '<<<END_TOOL_CALL>>>',
+  upstreamVersion: '3.141.1',   // 必带，否则 400
+  timeoutMs: 180000,
+  panelPassword: '',
+  apiKeys: [],
+  logKeep: 500,
+};
+
+let cache = null;
+let chain = Promise.resolve();
+
+function ensureDir() {
+  if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+}
+
+function extractYfdU(cookie) {
+  for (const p of String(cookie || '').split(';')) {
+    const i = p.indexOf('=');
+    if (i < 0) continue;
+    const k = p.slice(0, i).trim();
+    if (k === 'YFD_U' || k === 'userid') return p.slice(i + 1).trim();
+  }
+  return '';
+}
+
+function genId() {
+  return 'acc_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+function norm(a) {
+  if (!a || typeof a !== 'object') return null;
+  const cookie = String(a.cookie || '').trim();
+  if (!cookie) return null;
+  return {
+    id: String(a.id || genId()),
+    name: String(a.name || '未命名'),
+    cookie,
+    yfdU: String(a.yfdU || extractYfdU(cookie)),
+    enabled: a.enabled !== false,
+    status: String(a.status || 'unknown'),   // ok|invalid|unknown
+    statusText: String(a.statusText || ''),
+    lastCheck: Number(a.lastCheck || 0),
+    lastUsed: Number(a.lastUsed || 0),
+    useCount: Number(a.useCount || 0),
+    failCount: Number(a.failCount || 0),
+    okCount: Number(a.okCount || 0),
+    createdAt: Number(a.createdAt || Date.now()),
+    nickname: String(a.nickname || ''),
+    userId: String(a.userId || ''),
+    quota: a.quota || null,
+  };
+}
+
+function load() {
+  if (cache) return cache;
+  ensureDir();
+  let raw = null;
+  try { raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8')); } catch { raw = null; }
+  const d = { accounts: [], keys: [], settings: { ...DEFAULT_SETTINGS } };
+  if (raw && typeof raw === 'object') {
+    if (Array.isArray(raw.accounts)) d.accounts = raw.accounts.map(norm).filter(Boolean);
+    if (Array.isArray(raw.keys)) d.keys = raw.keys.map(normKey).filter(Boolean);
+    if (raw.settings && typeof raw.settings === 'object') {
+      d.settings = { ...DEFAULT_SETTINGS, ...raw.settings };
+    }
+  }
+  // 迁移：旧版把 key 存在 settings.apiKeys 里，这里搬到独立密钥池
+  const legacy = (d.settings.apiKeys || []).filter(Boolean);
+  if (legacy.length) {
+    for (const k of legacy) {
+      if (!d.keys.some(x => x.key === k)) {
+        d.keys.push(normKey({ key: k, name: '迁移-' + k.slice(-6), enabled: true }));
+      }
+    }
+    d.settings.apiKeys = [];
+    cache = d;
+    persist();
+  }
+  cache = d;
+  return cache;
+}
+
+/** 归一化一条密钥。 */
+function normKey(k) {
+  if (!k || typeof k !== 'object') return null;
+  const key = String(k.key || '').trim();
+  if (!key) return null;
+  return {
+    id: String(k.id || ('key_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6))),
+    name: String(k.name || '密钥'),
+    key,
+    enabled: k.enabled !== false,
+    note: String(k.note || ''),
+    createdAt: Number(k.createdAt || Date.now()),
+    lastUsed: Number(k.lastUsed || 0),
+    useCount: Number(k.useCount || 0),
+  };
+}
+
+/** 生成一个 OpenAI 风格的随机 key。 */
+function genApiKey(prefix) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let s = '';
+  for (let i = 0; i < 48; i++) s += chars[(Math.random() * chars.length) | 0];
+  return (prefix || 'sk-leo-') + s;
+}
+
+function persist() {
+  const snap = JSON.stringify(cache, null, 2);
+  chain = chain.then(() => new Promise(res => {
+    try {
+      ensureDir();
+      const tmp = STORE_PATH + '.tmp';
+      fs.writeFileSync(tmp, snap, { mode: 0o600 });
+      fs.renameSync(tmp, STORE_PATH);
+    } catch (e) { console.error('[store] 写盘失败:', e.message); }
+    res();
+  }));
+  return chain;
+}
+
+module.exports = {
+  DEFAULT_SETTINGS, STORE_PATH, load, persist, norm, genId, extractYfdU,
+  listAccounts: () => load().accounts.slice(),
+  getAccount: id => load().accounts.find(a => a.id === id) || null,
+  addAccount({ name, cookie, yfdU }) {
+    const s = load();
+    const acc = norm({ id: genId(), name: name || ('账号' + (s.accounts.length + 1)), cookie, yfdU, status: 'unknown', createdAt: Date.now() });
+    if (!acc) throw new Error('cookie 不能为空');
+    s.accounts.push(acc); persist(); return acc;
+  },
+  updateAccount(id, patch) {
+    const s = load();
+    const i = s.accounts.findIndex(a => a.id === id);
+    if (i < 0) return null;
+    s.accounts[i] = norm({ ...s.accounts[i], ...patch, id });
+    persist(); return s.accounts[i];
+  },
+  removeAccount(id) {
+    const s = load();
+    const i = s.accounts.findIndex(a => a.id === id);
+    if (i < 0) return false;
+    s.accounts.splice(i, 1); persist(); return true;
+  },
+  recordResult(id, ok, reason) {
+    const s = load();
+    const a = s.accounts.find(x => x.id === id);
+    if (!a) return;
+    if (ok) {
+      a.okCount += 1; a.failCount = 0; a.status = 'ok'; a.statusText = ''; a.lastCheck = Date.now();
+    } else {
+      a.failCount += 1;
+      a.statusText = String(reason || '').slice(0, 200);
+      a.status = a.failCount >= (s.settings.maxFails || 3) ? 'invalid' : 'unknown';
+      if (a.status === 'invalid') a.enabled = false;
+      a.lastCheck = Date.now();
+    }
+    persist();
+  },
+  touchUsage(id) {
+    const s = load();
+    const a = s.accounts.find(x => x.id === id);
+    if (!a) return;
+    a.lastUsed = Date.now(); a.useCount += 1; persist();
+  },
+  getSettings: () => ({ ...load().settings }),
+  updateSettings(patch) {
+    const s = load();
+    s.settings = { ...s.settings, ...patch };
+    persist(); return s.settings;
+  },
+
+  // ─────────── 密钥池 ───────────
+  listKeys: () => load().keys.slice(),
+  getKey: id => load().keys.find(k => k.id === id) || null,
+  addKey({ name, key, note, enabled }) {
+    const s = load();
+    const k = normKey({
+      id: 'key_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: name || ('密钥' + (s.keys.length + 1)),
+      key: key || genApiKey(),
+      note, enabled: enabled !== false, createdAt: Date.now(),
+    });
+    if (!k) throw new Error('密钥内容不能为空');
+    if (s.keys.some(x => x.key === k.key)) throw new Error('该密钥已存在');
+    s.keys.push(k); persist(); return k;
+  },
+  updateKey(id, patch) {
+    const s = load();
+    const i = s.keys.findIndex(k => k.id === id);
+    if (i < 0) return null;
+    const merged = { ...s.keys[i], ...patch, id };
+    // key 值本身不允许改（避免误改导致客户端失效），只允许改元信息
+    merged.key = s.keys[i].key;
+    s.keys[i] = normKey(merged);
+    persist(); return s.keys[i];
+  },
+  removeKey(id) {
+    const s = load();
+    const i = s.keys.findIndex(k => k.id === id);
+    if (i < 0) return false;
+    s.keys.splice(i, 1); persist(); return true;
+  },
+  touchKey(id) {
+    const s = load();
+    const k = s.keys.find(x => x.id === id);
+    if (!k) return;
+    k.lastUsed = Date.now(); k.useCount += 1; persist();
+  },
+  /** 校验一个 Bearer key 是否有效，返回匹配的密钥对象或 null。 */
+  verifyKey(raw) {
+    const s = load();
+    const v = String(raw || '').trim();
+    if (!v) return null;
+    return s.keys.find(k => k.enabled && k.key === v) || null;
+  },
+  genApiKey,
+};

@@ -1,0 +1,25 @@
+{
+  "name": "leo-ai-proxy",
+  "version": "1.0.0",
+  "description": "小猿口算 AI 助手 → OpenAI 兼容 API 反代，带号池轮换、Tool Call、系统提示词、密钥池、网页面板",
+  "main": "src/proxy.js",
+  "scripts": {
+    "start": "node src/proxy.js",
+    "dev": "node src/proxy.js"
+  },
+  "keywords": [
+    "openai",
+    "api-proxy",
+    "yuanfudao",
+    "leo-ai",
+    "deepseek",
+    "tool-call"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "devDependencies": {},
+  "license": "MIT",
+  "private": false
+}
