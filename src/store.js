@@ -21,6 +21,13 @@ const DEFAULT_SETTINGS = {
   panelPassword: '',
   apiKeys: [],
   logKeep: 500,
+
+  // ── 流式节奏 ──
+  // 上游是「整段生成完再一次性 flush」，157 帧全在同一毫秒到达，
+  // 客户端只渲染一次，观感是「等几秒 → 瞬间蹦出一大段」。
+  // streamPaceMs > 0 时网关把 chunk 排队匀速吐出，制造真实流式节奏。
+  // 0 = 直通（保持原样）。建议 25~40ms。
+  streamPaceMs: 30,
   // ── 强约束提示词（data/prompt-strict.txt）──
   // 默认开启：任何请求（含不带 tools 的普通对话）都注入这份模板。
   // 之前它定义了 loadPromptTemplate() 却从未被调用，等于从未生效。

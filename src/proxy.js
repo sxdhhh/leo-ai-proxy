@@ -525,7 +525,55 @@ async function handleChat(req, res, body) {
   });
 
   let closed = false;
-  const write = o => { if (!closed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
+  const writeRaw = o => { if (!closed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
+
+  /* ── 节奏重排（pace）──
+   *
+   * 为什么需要：上游是一次性 flush 的。实测 157 帧全在同一毫秒到达，
+   * 客户端即使逐帧渲染，视觉上也是一次性蹦出一大段。
+   *
+   * 做法：把 content / reasoning_content 的 chunk 入队，
+   * 用一个固定间隔的定时器匀速吐出；tool_calls、role 首帧等直接放行，
+   * 避免拖慢工具调用与首字节。
+   *
+   * pace=0 时退化为直通（与改动前完全一致）。
+   */
+  const PACE_MS = Math.max(0, Number(s.streamPaceMs) || 0);
+  const queue = [];
+
+  /*
+   * 固定间隔泵：每 PACE_MS 从队列取一帧发出。
+   *
+   * 关键：入队后【不立即发送】，否则上游同步涌入的 149 帧会一帧一拍地
+   * 全部立刻发出去，节流形同虚设（上一版就是这么失效的）。
+   * 这里用一个常驻的 setInterval，只在队列非空时真正取数据。
+   */
+  const drain = () => {
+    if (closed) { queue.length = 0; return; }
+    const item = queue.shift();
+    if (item === undefined) return;
+    writeRaw(item);
+  };
+
+  const write = o => {
+    if (closed) return;
+    if (!PACE_MS) { writeRaw(o); return; }   // 未开节奏：直通
+    const delta = o && o.choices && o.choices[0] && o.choices[0].delta;
+    // 只有纯文本增量入队；工具调用、role 首帧、finish 帧直接发
+    const textOnly = delta && (delta.content || delta.reasoning_content)
+      && !delta.tool_calls;
+    if (!textOnly) { writeRaw(o); return; }
+    queue.push(o);
+  };
+
+  /** 等队列排空后再收尾，否则 [DONE] 会插到正文前面。 */
+  const finishAfterDrain = reason => {
+    const go = () => {
+      if (queue.length) { setTimeout(go, PACE_MS || 10); return; }
+      finish(reason);
+    };
+    go();
+  };
   const finish = reason => {
     if (closed) return;
     write({
@@ -542,6 +590,14 @@ async function handleChat(req, res, body) {
   });
 
   chunk({ role: 'assistant', content: '' });
+  // 启动节奏泵（PACE_MS>0 才有意义）
+  let paceTimer = null;
+  if (PACE_MS > 0) {
+    paceTimer = setInterval(drain, PACE_MS);
+    if (paceTimer.unref) paceTimer.unref();
+    res.on('close', () => { if (paceTimer) clearInterval(paceTimer); });
+    res.on('finish', () => { if (paceTimer) clearInterval(paceTimer); });
+  }
   /*
    * 立刻把响应头和首个 chunk 推出去。
    *
@@ -631,7 +687,7 @@ async function handleChat(req, res, body) {
   if (!r.ok) {
     log(`chat stream 失败 tried=${r.tried} reason=${r.lastReason}`);
     write({ error: { message: r.lastReason || '全部账号失败', type: 'upstream_error' } });
-    return finish('stop');
+    return finishAfterDrain('stop');
   }
 
   // 收尾：先把 think 残留吐完
@@ -647,7 +703,7 @@ async function handleChat(req, res, body) {
   }
 
   log(`chat stream ok acc=${r.account.name} len=${r.result.text.length} tools=${toolP.calls.length} think=${wantThink}`);
-  finish(toolP.calls.length ? 'tool_calls' : 'stop');
+  finishAfterDrain(toolP.calls.length ? 'tool_calls' : 'stop');
 }
 
 // ─────── 路由 ───────
