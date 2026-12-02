@@ -85,6 +85,8 @@ function loadChains() {
   if (_chains) return _chains;
   const candidates = [
     process.env.PK_NODE_CHAINS,
+    // 项目自带的 vendor
+    __dirname + '/../vendor/pk/builtin-chains',
     '/root/pk-node/src/builtin-chains',
     '../pk-node/src/builtin-chains',
   ].filter(Boolean);

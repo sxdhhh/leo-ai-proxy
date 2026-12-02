@@ -246,6 +246,8 @@ function getSigner() {
   signTried = true;
   const candidates = [
     process.env.LEO_SIGN_MODULE,
+    // 项目自带的 vendor（零外部依赖，跟着仓库走）
+    __dirname + '/../vendor/pk/native',
     '/root/pk-node/src/native',
     '../pk-node/src/native',
   ].filter(Boolean);
