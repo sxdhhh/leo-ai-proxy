@@ -14,6 +14,9 @@ const DEFAULT_SETTINGS = {
   systemPromptMode: 'off',      // off | replace | append
   systemPrompt: '',
   toolCallEnabled: true,
+  // native = 让模型直接吐 OpenAI 原生 tool_calls（默认）
+  // marker = 旧行为，用 <<<TOOL_CALL>>> 私有标记（native 不稳时回退）
+  toolCallMode: 'native',
   toolCallStart: '<<<TOOL_CALL>>>',
   toolCallEnd: '<<<END_TOOL_CALL>>>',
   upstreamVersion: '3.141.1',   // 必带，否则 400
@@ -52,7 +55,9 @@ const DEFAULT_SETTINGS = {
   // 上游 prompt 的限制都是条件式的，条件不满足不触发。
   // 把请求语义重述到前置条件之外，用户真实意图仍被满足。
   // 只处理最后一条 user 消息，不碰历史轮次。
-  reframe: true,
+  // 默认关：用户自带严格提示词 + 角色卡时，重述会把角色扮演改写成
+  // 「情境演练」，反而触发模型防御。需要时在面板打开。
+  reframe: false,
   // ── 思考档位 ──
   // reasoning_effort 只给布尔时用的默认档位：low | medium | high
   thinkLevel: 'medium',
@@ -60,9 +65,9 @@ const DEFAULT_SETTINGS = {
   // 上游只吃一个 userInput，多轮/工具历史全压进这条字符串。
   // 不设预算时调用几次工具就会膨胀到几万字，模型丢失当前任务
   //（表现为「调用几次就萎了」）。
-  maxTotalChars: 24000,      // 整个 userInput 上限（字符）
-  maxToolResultChars: 4000,  // 单条工具结果上限
-  maxToolCallsPerTurn: 8,    // 单轮工具调用痕迹上限，超出折叠
+  maxTotalChars: 0,          // 0 = 不限制（截断会伤多轮工具链）
+  maxToolResultChars: 0,     // 0 = 不截断单条工具结果
+  maxToolCallsPerTurn: 0,    // 0 = 不折叠单轮工具调用
 };
 
 let cache = null;

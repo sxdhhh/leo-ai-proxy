@@ -33,9 +33,9 @@
 
 /** 默认预算（字符数，不是 token）。中文 1 字≈1 字符。 */
 const DEFAULT = {
-  maxTotalChars: 24000,   // 整个 userInput 目标上限
-  maxToolResultChars: 4000, // 单条工具结果上限
-  maxToolCallsPerTurn: 8,   // 单轮工具调用痕迹上限（超出折叠）
+  maxTotalChars: 0,      // 0 = 不限制总量（截断会伤多轮工具链，默认关）
+  maxToolResultChars: 0,  // 0 = 不截断单条工具结果
+  maxToolCallsPerTurn: 0, // 0 = 不折叠单轮工具调用
   keepFirstUser: true,      // 是否尽量保留首轮用户消息
 };
 
@@ -78,6 +78,10 @@ function trimToolResult(content, opt = {}) {
  */
 function fit(lines, opt = {}) {
   const cfg = { ...DEFAULT, ...opt };
+  // 全 0 = 不做任何限制，原样返回（不复制、不改写）
+  if (!(cfg.maxTotalChars > 0) && !(cfg.maxToolResultChars > 0)) {
+    return { lines, dropped: 0, chars: lines.reduce((n, x) => n + x.text.length + 2, 0), trimmed: 0 };
+  }
   const arr = lines.map(x => ({ ...x }));
 
   // 1) 先逐条截断工具结果
@@ -124,6 +128,7 @@ function fit(lines, opt = {}) {
 /** 折叠单轮内过多的工具调用痕迹 */
 function foldToolCalls(lines, opt = {}) {
   const cfg = { ...DEFAULT, ...opt };
+  if (!(cfg.maxToolCallsPerTurn > 0)) return lines;   // 0 = 不折叠
   const out = [];
   let run = 0;
   for (const it of lines) {
