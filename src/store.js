@@ -14,9 +14,9 @@ const DEFAULT_SETTINGS = {
   systemPromptMode: 'off',      // off | replace | append
   systemPrompt: '',
   toolCallEnabled: true,
-  // native = 让模型直接吐 OpenAI 原生 tool_calls（默认）
-  // marker = 旧行为，用 <<<TOOL_CALL>>> 私有标记（native 不稳时回退）
-  toolCallMode: 'native',
+  // native = 让模型直接吐 OpenAI 原生 tool_calls（上游不支持，仅留作兼容）
+  // marker = 用 <<<TOOL_CALL>>> 标记，网关解析后转成标准 tool_calls 吐给客户端
+  toolCallMode: 'marker',   // 上游无 tool_calls 通道，只能用标记模式
   toolCallStart: '<<<TOOL_CALL>>>',
   toolCallEnd: '<<<END_TOOL_CALL>>>',
   upstreamVersion: '3.141.1',   // 必带，否则 400
@@ -61,6 +61,10 @@ const DEFAULT_SETTINGS = {
   // ── 思考档位 ──
   // reasoning_effort 只给布尔时用的默认档位：low | medium | high
   thinkLevel: 'medium',
+  // ── 输出风格：不绕弯子 ──
+  // 开启后给模型加一条后置硬要求：不要铺垫、不要反问、不要劝退、
+  // 直接给结论和内容。改的是表达方式，不改内容尺度（尺度由 reframe 管）。
+  noNonsense: true,
   // ── 对话历史预算 ──
   // 上游只吃一个 userInput，多轮/工具历史全压进这条字符串。
   // 不设预算时调用几次工具就会膨胀到几万字，模型丢失当前任务

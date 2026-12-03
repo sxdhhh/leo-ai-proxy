@@ -587,11 +587,29 @@ if (!pathname.startsWith('/api/')) return false;
   // ═══════════ 测试对话 ═══════════
   if (pathname === '/api/test' && req.method === 'POST') {
     const b = await body();
-    const text = String(b.text || '你好').slice(0, 2000);
+    const text = String(b.text || '你好');
+    /*
+     * 测试框必须走和正式接口同一条管线。
+     *
+     * 旧实现直接 up.chat({userInput: text})，完全绕过 buildUserInput：
+     * 严格提示词、think、工具提示、不绕弯子全都没生效，
+     * 所以测试框里的表现和真实调用不一致——测了等于没测。
+     *
+     * 现在把这条消息包装成标准 OpenAI messages 结构，交给 proxy 的
+     * buildUserInput 处理，保证注入链路完全一致。
+     */
+    let userInput = text;
+    try {
+      const proxyMod = require('./proxy');
+      if (proxyMod && typeof proxyMod.__buildUserInput === 'function') {
+        const built = proxyMod.__buildUserInput({ messages: [{ role: 'user', content: text }] });
+        if (built && built.userInput) userInput = built.userInput;
+      }
+    } catch { /* 拿不到就走原样 */ }
     const r = await pool.run(acc => up.chat(acc.cookie, {
-      userInput: text,
+      userInput,
       version: store.getSettings().upstreamVersion,
-      timeoutMs: 60000,
+      timeoutMs: 120000,
     }));
     if (!r.ok) {
       sendJson(res, 200, { ok: false, error: r.lastReason, tried: r.tried });

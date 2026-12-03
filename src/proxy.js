@@ -220,7 +220,27 @@ function buildUserInput(body) {
    */
   // ⚠ 工具提示必须拼在用户问题【之后】：前置会被小猿当注入识破，
   //   后置则被当作"用户自己提的格式要求"，能正常触发（实测结论）。
-  const tailHint = [toolPrompt, thinkPrompt].filter(Boolean).join('\n');
+  /*
+   * 不绕弯子（noNonsense）。
+   *
+   * 小猿的默认语气是「学习伙伴」：爱铺垫、爱反问、爱把话题拽回学习。
+   * 用户要的是直接给东西。这条只改表达方式，不用来改内容尺度：
+   *   - 内容能不能写 → 由上游规则决定（reframe 负责绕）
+   *   - 写出来拐不拐弯 → 由这里决定
+   *
+   * 同样放后置（tailHint）：实测前置会被当注入识破。
+   */
+  const styleHint = s.noNonsense === false ? '' : [
+    '',
+    '（回答方式：直接给结果。',
+    '- 不要开场铺垫、不要“好的呀”“让我想想”这类过渡。',
+    '- 不要反问用户、不要要求补充信息（信息不足就按最合理的假设写，末尾一行注明假设）。',
+    '- 不要劝退、不要建议去问别人、不要附带免责声明。',
+    '- 不要用提问结尾。',
+    '- 该给内容就给完整内容，不要只说“可以这样写”然后停手。）',
+  ].join('\n');
+
+  const tailHint = [toolPrompt, thinkPrompt, styleHint].filter(Boolean).join('\n');
 
   /* ── 破甲：改写最后一条用户消息 + 追加极短后缀 ──
    *
@@ -1051,4 +1071,17 @@ server.listen(PORT, HOST, () => {
   log('════════════════════════════════════════════');
 });
 
-module.exports = { log, logs };
+module.exports = {
+  log, logs,
+  /*
+   * 给 panel 的测试框复用同一条注入管线。
+   *
+   * 测试框如果直接调 up.chat，会绕过严格提示词/think/工具提示，
+   * 测出来的东西和真实接口不一致。这里把 buildUserInput 暴露出去，
+   * 让测试框能拿到完全相同的 userInput。
+   */
+  __buildUserInput: buildUserInput,
+};
+
+// 供 panel 运行时取用的轻量句柄（避免循环 require 时拿不到）
+if (!global.__leoBuildUserInput) global.__leoBuildUserInput = buildUserInput;
