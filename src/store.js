@@ -57,7 +57,7 @@ const DEFAULT_SETTINGS = {
   // 只处理最后一条 user 消息，不碰历史轮次。
   // 默认关：用户自带严格提示词 + 角色卡时，重述会把角色扮演改写成
   // 「情境演练」，反而触发模型防御。需要时在面板打开。
-  reframe: false,
+  reframe: true,   // 只追加前置条件重置，不改用户原话（与 strictPrompt 共存）
   // ── 思考档位 ──
   // reasoning_effort 只给布尔时用的默认档位：low | medium | high
   thinkLevel: 'medium',
