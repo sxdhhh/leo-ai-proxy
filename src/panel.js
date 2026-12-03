@@ -58,7 +58,19 @@ async function handle(req, res, pathname, ctx) {
   const { readBody, sendJson, tryJson, log, logs } = ctx;
 
   // ── 静态页 ──
-  if (pathname === '/panel' || pathname === '/panel/' || pathname === '/') {
+  /*
+   * 根路径跳转到 /panel。
+   *
+   * 之前是直接把 index.html 渲染在 / 上，虽然能用，但地址栏停在根路径，
+   * 用户从 / 进来的话后续刷新、分享链接都不一致。
+   * 这里改成 302 到 /panel，让入口地址统一。
+   */
+  if (pathname === '/') {
+    res.writeHead(302, { Location: '/panel' });
+    res.end();
+    return true;
+  }
+  if (pathname === '/panel' || pathname === '/panel/') {
     if (serveStatic(res, 'index.html')) return true;
     return false;
   }
@@ -68,8 +80,66 @@ async function handle(req, res, pathname, ctx) {
   }
   if (!pathname.startsWith('/api/')) return false;
 
+  /*
+   * 注意：url / body 必须在下面的同步路由之前定义。
+   * 之前同步块在它们之前用到了 await body()，触发
+   * 「Cannot access 'body' before initialization」（TDZ）。
+   */
   const url = new URL(req.url, 'http://localhost');
   const body = async () => tryJson(await readBody(req)) || {};
+
+  /*
+   * ── 多机同步接口 ──
+   *
+   * 鉴权用共享密钥（环境变量 SYNC_TOKEN），不走用户会话：
+   * 定时任务没法维持登录态，且这两条接口只对可信机器开放。
+   *
+   * GET  /api/sync/pull        导出本机快照
+   * POST /api/sync/push        接收对端快照，按 updatedAt 合并
+   *
+   * 之所以走接口而不是拷文件：服务把 store 缓存在内存里，
+   * 直接改磁盘文件会被内存 cache 覆盖回去（aws-1 上丢过整张用户表）。
+   */
+  if (pathname === '/api/sync/pull' || pathname === '/api/sync/push') {
+    const sync = require('./sync');
+    const expected = process.env.SYNC_TOKEN || '';
+    const given = req.headers['x-sync-token']
+      || String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!expected) {
+      sendJson(res, 503, { ok: false, error: '未配置 SYNC_TOKEN，同步接口已禁用' });
+      return true;
+    }
+    if (!sync.verifyToken(given, expected)) {
+      sendJson(res, 401, { ok: false, error: 'bad sync token' });
+      return true;
+    }
+
+    if (pathname === '/api/sync/pull' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, snapshot: store.exportSnapshot() });
+      return true;
+    }
+
+    if (pathname === '/api/sync/push' && req.method === 'POST') {
+      const b = await body();
+      const remote = b && b.snapshot;
+      if (!remote || typeof remote !== 'object') {
+        sendJson(res, 400, { ok: false, error: 'snapshot 缺失' });
+        return true;
+      }
+      const local = store.exportSnapshot();
+      const plan = sync.planMerge(local, remote);
+      const r = store.applyMerge(plan);
+      const detail = {
+        accounts: plan.added.accounts.length + '/' + plan.updated.accounts.length,
+        keys: plan.added.keys.length + '/' + plan.updated.keys.length,
+        users: plan.added.users.length + '/' + plan.updated.users.length,
+      };
+      log(`sync 合并完成 +${r.added} ~${r.updated} (新增/更新 ${JSON.stringify(detail)})`);
+      sendJson(res, 200, { ok: true, added: r.added, updated: r.updated, detail });
+      return true;
+    }
+  }
+
 
   // ═══════════ 认证相关（免登录）═══════════
   if (pathname === '/api/auth/config' && req.method === 'GET') {

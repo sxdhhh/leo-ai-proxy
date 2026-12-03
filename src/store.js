@@ -86,6 +86,8 @@ function norm(a) {
     nickname: String(a.nickname || ''),
     userId: String(a.userId || ''),
     quota: a.quota || null,
+    // 同步用：本记录的最近修改时间（后写覆盖依据）
+    updatedAt: Number(a.updatedAt || a.createdAt || Date.now()),
   };
 }
 
@@ -142,6 +144,7 @@ function normKey(k) {
     createdAt: Number(k.createdAt || Date.now()),
     lastUsed: Number(k.lastUsed || 0),
     useCount: Number(k.useCount || 0),
+    updatedAt: Number(k.updatedAt || k.createdAt || Date.now()),
   };
 }
 
@@ -191,7 +194,7 @@ module.exports = {
   getAccount: id => load().accounts.find(a => a.id === id) || null,
   addAccount({ name, cookie, yfdU, ownerId }) {
     const s = load();
-    const acc = norm({ id: genId(), name: name || ('账号' + (s.accounts.length + 1)), cookie, yfdU, ownerId, status: 'unknown', createdAt: Date.now() });
+    const acc = norm({ id: genId(), name: name || ('账号' + (s.accounts.length + 1)), cookie, yfdU, ownerId, status: 'unknown', createdAt: Date.now(), updatedAt: Date.now() });
     if (!acc) throw new Error('cookie 不能为空');
     s.accounts.push(acc); persist(); return acc;
   },
@@ -199,7 +202,7 @@ module.exports = {
     const s = load();
     const i = s.accounts.findIndex(a => a.id === id);
     if (i < 0) return null;
-    s.accounts[i] = norm({ ...s.accounts[i], ...patch, id });
+    s.accounts[i] = norm({ ...s.accounts[i], ...patch, id, updatedAt: Date.now() });
     persist(); return s.accounts[i];
   },
   removeAccount(id) {
@@ -245,7 +248,7 @@ module.exports = {
       id: 'key_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
       name: name || ('密钥' + (s.keys.length + 1)),
       key: key || genApiKey(),
-      note, ownerId, enabled: enabled !== false, createdAt: Date.now(),
+      note, ownerId, enabled: enabled !== false, createdAt: Date.now(), updatedAt: Date.now(),
     });
     if (!k) throw new Error('密钥内容不能为空');
     if (s.keys.some(x => x.key === k.key)) throw new Error('该密钥已存在');
@@ -255,7 +258,7 @@ module.exports = {
     const s = load();
     const i = s.keys.findIndex(k => k.id === id);
     if (i < 0) return null;
-    const merged = { ...s.keys[i], ...patch, id };
+    const merged = { ...s.keys[i], ...patch, id, updatedAt: Date.now() };
     // key 值本身不允许改（避免误改导致客户端失效），只允许改元信息
     merged.key = s.keys[i].key;
     s.keys[i] = normKey(merged);
@@ -281,4 +284,61 @@ module.exports = {
     return s.keys.find(k => k.enabled && k.key === v) || null;
   },
   genApiKey,
+
+  /* ─────────── 多机同步 ───────────
+   *
+   * 只导出/合并数据集合，不含 settings 与 sessions：
+   *   settings 各机可不同（比如流式节奏），不该互相覆盖
+   *   sessions 是本机会话，跨机复制等于共享登录态，不安全
+   */
+  exportSnapshot() {
+    const s = load();
+    return {
+      at: Date.now(),
+      accounts: s.accounts.map(a => ({ ...a })),
+      keys: s.keys.map(k => ({ ...k })),
+      users: (s.users || []).map(u => ({ ...u })),
+    };
+  },
+
+  /**
+   * 按合并计划落地。调用方先算好 plan（见 sync.planMerge），
+   * 这里只负责写进内存并 persist，保证 cache 与磁盘一致。
+   *
+   * @param {{added:object, updated:object}} plan
+   * @returns {{added:number, updated:number}}
+   */
+  applyMerge(plan) {
+    const s = load();
+    let added = 0;
+    let updated = 0;
+
+    for (const name of ['accounts', 'keys', 'users']) {
+      const normFn = name === 'accounts' ? norm : (name === 'keys' ? normKey : null);
+      const list = name === 'users' ? (s.users = s.users || []) : s[name];
+
+      for (const rec of (plan.added && plan.added[name]) || []) {
+        if (!rec || !rec.id) continue;
+        if (list.some(x => x.id === rec.id)) continue;
+        const n = normFn ? normFn(rec) : rec;
+        if (!n) continue;
+        list.push(n);
+        added += 1;
+      }
+
+      for (const rec of (plan.updated && plan.updated[name]) || []) {
+        if (!rec || !rec.id) continue;
+        const i = list.findIndex(x => x.id === rec.id);
+        if (i < 0) continue;
+        // 合并时保留本端的运行时字段（使用次数等），只吸收对端的内容字段
+        const merged = normFn ? normFn({ ...list[i], ...rec }) : { ...list[i], ...rec };
+        if (!merged) continue;
+        list[i] = merged;
+        updated += 1;
+      }
+    }
+
+    if (added || updated) persist();
+    return { added, updated };
+  },
 };
