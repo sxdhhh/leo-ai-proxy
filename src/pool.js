@@ -41,13 +41,26 @@ function pick(exclude = []) {
  * @param {(account) => Promise<{ok:boolean, reason?:string}>} fn
  * @returns {Promise<{ok:boolean, account?:object, result?:object, tried:number, lastReason?:string}>}
  */
-async function run(fn) {
+async function run(fn, opt = {}) {
   const s = store.getSettings();
   const maxTry = s.autoRetry ? Math.max(1, s.retryTimes || 3) : 1;
   const tried = [];
   let lastReason = '';
-
   for (let i = 0; i < maxTry; i++) {
+    /*
+     * 重试前先问调用方：还能不能重试。
+     *
+     * 流式场景必须问。因为第一次尝试可能已经把部分 delta 推给了客户端，
+     * 这时换账号重试会让客户端收到「前半段 + 另一账号的完整版」，
+     * 表现为回答重复。这是「有时候回答重复」的真正原因：
+     * 只在「已有输出 + 上游中途失败」时触发，所以是偶发。
+     */
+    if (i > 0 && typeof opt.shouldRetry === 'function' && !opt.shouldRetry()) {
+      return {
+        ok: false, tried: tried.length,
+        lastReason: (lastReason || '失败') + '（已开始输出，不再重试以免内容重复）',
+      };
+    }
     const acc = pick(tried);
     if (!acc) {
       return { ok: false, tried: tried.length, lastReason: lastReason || '没有可用账号' };

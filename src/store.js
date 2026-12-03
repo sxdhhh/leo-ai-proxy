@@ -53,6 +53,16 @@ const DEFAULT_SETTINGS = {
   // 把请求语义重述到前置条件之外，用户真实意图仍被满足。
   // 只处理最后一条 user 消息，不碰历史轮次。
   reframe: true,
+  // ── 思考档位 ──
+  // reasoning_effort 只给布尔时用的默认档位：low | medium | high
+  thinkLevel: 'medium',
+  // ── 对话历史预算 ──
+  // 上游只吃一个 userInput，多轮/工具历史全压进这条字符串。
+  // 不设预算时调用几次工具就会膨胀到几万字，模型丢失当前任务
+  //（表现为「调用几次就萎了」）。
+  maxTotalChars: 24000,      // 整个 userInput 上限（字符）
+  maxToolResultChars: 4000,  // 单条工具结果上限
+  maxToolCallsPerTurn: 8,    // 单轮工具调用痕迹上限，超出折叠
 };
 
 let cache = null;

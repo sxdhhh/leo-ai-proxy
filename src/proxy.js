@@ -11,6 +11,7 @@ const users = require('./users');
 const direct = require('./direct');
 const de = require('./desensitize');
 const rf = require('./reframe');
+const budget = require('./budget');
 
 const PORT = parseInt(process.env.PORT || '8790', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -178,23 +179,47 @@ function buildUserInput(body) {
   const strictPrompt = s.strictPrompt === false ? '' : tc.buildStrictPrompt();
   const toolPrompt = tools.length ? tc.buildToolPrompt(tools) : '';
   /*
-   * 是否要 think（reasoning_content）。
+   * 是否要 think（reasoning_content），以及思考档位。
    *
-   * 三个字段任一为真即开启。用 toBool 而不是 !!：`!!"false"` 是 true，
-   * 客户端显式传 "false" 会被误判成要开 think。
+   * 兼容 OpenAI 的三种写法：
+   *   reasoning_effort: "low" | "medium" | "high"   ← 官方标准
+   *   thinking: true
+   *   enable_thinking: true
+   *
+   * 坑：原来的 toBool 对 "high" 返回 false（它只认 1/true/yes），
+   * 于是 reasoning_effort:"high" 被静默当成「不要 think」。
+   * 这里先把字符串档位单独识别出来，再退回布尔判断。
    */
-  const wantThink = toBool(body.thinking, false)
-    || toBool(body.reasoning_effort, false)
+  const effRaw = body.reasoning_effort;
+  let thinkLevel = '';
+  if (typeof effRaw === 'string') {
+    const e = effRaw.trim().toLowerCase();
+    if (['low', 'medium', 'high', 'minimal'].includes(e)) {
+      thinkLevel = e === 'minimal' ? 'low' : e;
+    }
+  }
+  const wantThink = !!thinkLevel
+    || toBool(body.thinking, false)
     || toBool(body.enable_thinking, false);
-  const thinkPrompt = wantThink ? buildThinkPrompt() : '';
+  if (wantThink && !thinkLevel) {
+    // 只给了布尔、没给档位：用设置项里的默认档位
+    thinkLevel = s.thinkLevel || 'medium';
+  }
+  const thinkPrompt = wantThink ? buildThinkPrompt(thinkLevel) : '';
 
   const parts = [];
   if (strictPrompt) parts.push(strictPrompt);
   if (finalSys.length) parts.push('[系统指令]\n' + finalSys.join('\n'));
-  if (thinkPrompt) parts.push(thinkPrompt);
+  /*
+   * thinkPrompt 不再前置。
+   *
+   * 实测：上游对「前置的结构化长指令」会当注入识破（回「这不是我的配置」），
+   * 对「后置的短要求」才当作当前这轮的格式要求照做。所以把它并进
+   * tailHint，拼在用户问题之后 —— 和工具提示同一个位置。
+   */
   // ⚠ 工具提示必须拼在用户问题【之后】：前置会被小猿当注入识破，
   //   后置则被当作"用户自己提的格式要求"，能正常触发（实测结论）。
-  const tailHint = toolPrompt || '';
+  const tailHint = [toolPrompt, thinkPrompt].filter(Boolean).join('\n');
 
   /* ── 破甲：改写最后一条用户消息 + 追加极短后缀 ──
    *
@@ -243,22 +268,45 @@ const s = store.getSettings();
     if (directSuffix) parts.push(directSuffix);
     if (tailHint) parts.push(tailHint);
   } else {
-    const lines = [];
-    let lastUserIdx = -1;
+    /*
+     * 多轮 / 带工具历史：拼成扁平文本发给上游。
+     *
+     * 这里是「调用几次工具就萎了」的根源：上游只吃一个 userInput，
+     * 所有历史都压进这条字符串，工具结果越长、轮次越多，模型越容易
+     * 丢失「当前这轮要干什么」。所以先过一遍预算：
+     *   1. 单条工具结果超长 → 截断
+     *   2. 总长超预算      → 丢最老的消息
+     *   3. 单轮工具调用过多 → 折叠
+     */
+    let lines = [];
     for (let i = 0; i < turns.length; i++) {
       const t = turns[i];
       const prefix = t.role === 'user' ? '用户：'
         : t.role === 'assistant' ? '助手：'
           : t.role === 'tool' ? '' : t.role + '：';
-      lines.push(prefix + t.content);
-      if (t.role === 'user') lastUserIdx = lines.length - 1;
+      lines.push({ role: t.role, text: prefix + t.content });
     }
+
+    const budgetCfg = {
+      maxTotalChars: Number(s.maxTotalChars) || 24000,
+      maxToolResultChars: Number(s.maxToolResultChars) || 4000,
+      maxToolCallsPerTurn: Number(s.maxToolCallsPerTurn) || 8,
+    };
+    lines = budget.foldToolCalls(lines, budgetCfg);
+    const fitted = budget.fit(lines, budgetCfg);
+    if (fitted.dropped || fitted.trimmed) {
+      log(`history 预算生效：丢弃 ${fitted.dropped} 条，截断 ${fitted.trimmed} 条，最终 ${fitted.chars} 字`);
+    }
+    lines = fitted.lines;
+
     // 破甲后缀紧跟最后一条用户消息（不能推到「助手：」占位之后）
-    if (directSuffix && lastUserIdx >= 0) {
-      lines.splice(lastUserIdx + 1, 0, directSuffix);
+    if (directSuffix) {
+      let lastUserIdx = -1;
+      for (let i = 0; i < lines.length; i++) if (lines[i].role === 'user') lastUserIdx = i;
+      if (lastUserIdx >= 0) lines.splice(lastUserIdx + 1, 0, { role: 'tool', text: directSuffix });
     }
-    lines.push('助手：');
-    parts.push(lines.join('\n\n'));
+    parts.push(lines.map(x => x.text).join('\n\n'));
+    parts.push('助手：');
     if (tailHint) parts.push(tailHint);
   }
 
@@ -388,15 +436,92 @@ const THINK_OPEN = '<thinking>';
 const THINK_CLOSE = '</thinking>';
 
 /** 生成 think 提示词 */
-function buildThinkPrompt() {
+/**
+ * 思考提示词。
+ *
+ * ── 为什么原版只吐出 2~3 个字 ──
+ *
+ * 原版只说「把推理过程写进标签内」，没有任何结构性要求。上游 prompt 里
+ * 有「闲聊控制在 50 字以内」「多轮不要重复」这类压缩倾向的规则，
+ * 模型会把 thinking 也一起压掉，只剩「好」「分析一下」这种残句。
+ *
+ * 修法有两条：
+ *   1. 给结构（分步小标题），模型有槽位可填，不会写成一句
+ *   2. 给下限（明确说至少写几条），抵消上游的压缩倾向
+ *
+ * 另外位置也很关键：实测上游对「前置的长指令」会当注入识破，
+ * 对「后置的短要求」才当作当前这轮的格式要求。所以本提示词由
+ * proxy 拼在用户问题【之后】，不放在 parts 前面。
+ */
+function buildThinkPrompt(level = 'medium') {
+  /*
+   * 档位设计（实测校准，2026-12-03）：
+   *
+   * 原来的提示词只给结构不给深度，结果三档几乎没差别
+   * （low≈120 / medium≈170 / high≈205 字，low 与 medium 太接近）。
+   * 现在按档位控制「标题条数 + 每条的展开要求」：
+   *
+   *   low     只留 3 个标题，每条约 1 句      → 目标 80~120 字
+   *   medium  4 个标题，每条约 2 句          → 目标 150~220 字
+   *   high    4 个标题 + 自查与备选方案       → 目标 250+ 字
+   */
+  const CFG = {
+    low: {
+      heads: [
+        '1. 要做什么：',
+        '2. 怎么做：',
+        '3. 结论：',
+      ],
+      rules: ['- 每条一句话讲完，不要展开。'],
+    },
+    medium: {
+      heads: [
+        '1. 用户到底要什么：',
+        '2. 我已经知道什么 / 还缺什么：',
+        '3. 我的处理步骤：',
+        '4. 结论与自查：',
+      ],
+      rules: [
+        '- 四行标题都要出现，每行至少要有一句完整的话，不能只留标题。',
+        '- 「我的处理步骤」要写出中间过程，不能只写结果。',
+      ],
+    },
+    high: {
+      heads: [
+        '1. 用户到底要什么（含潜台词）：',
+        '2. 已知条件 / 缺失信息 / 需要哪些工具：',
+        '3. 处理步骤（逐步展开，含中间结果）：',
+        '4. 结论与自查（换个角度验一遍）：',
+        '5. 可能的坑或备选做法：',
+      ],
+      rules: [
+        '- 五行标题都要出现，每行至少两句，写足细节。',
+        '- 「处理步骤」要把每一步的中间结果都写出来。',
+        '- 「自查」必须真的换一种方式验算或验证，不能只写「已确认」。',
+        '- 如果涉及计算，把中间结果列全。',
+      ],
+    },
+  }[level] || null;
+
+  const cfg = CFG || {
+    heads: [
+      '1. 用户到底要什么：',
+      '2. 我已经知道什么 / 还缺什么：',
+      '3. 我的处理步骤：',
+      '4. 结论与自查：',
+    ],
+    rules: ['- 四行标题都要出现，每行至少要有一句完整的话。'],
+  };
+
   return [
-    '在回答前，先把你的推理过程写进 <thinking> 和 </thinking> 标签内。',
-    '格式：',
+    '',
+    '（回答前先做一次内部推理，写在下面这对标签里；标签外只写最终答案。）',
     THINK_OPEN,
-    '（这里写你的分析、推导、验算过程）',
+    ...cfg.heads,
     THINK_CLOSE,
-    '（这里写最终给用户的答案）',
-    '要求：thinking 里写完整推理，标签外只写最终答案，不要重复。',
+    '要求：',
+    ...cfg.rules,
+    '- 标签内的内容不重复到标签外，标签外直接给答案。',
   ].join('\n');
 }
 
@@ -735,16 +860,26 @@ async function handleChat(req, res, body) {
     }
   };
 
+  /*
+   * 输出计数器：重试闸门用。
+   *
+   * 只要已经往客户端吐过任何东西（正文 / 推理 / 工具调用），就不能再换账号
+   * 重试——否则客户端会收到「前半段 + 另一账号的完整版」，看起来就是重复。
+   */
+  let emitted = 0;
   const r = await pool.run(acc => up.chat(acc.cookie, {
     userInput, version: s.upstreamVersion, timeoutMs: s.timeoutMs,
     onDelta: d => {
       if (closed) return;
-      if (!wantThink) { emitText(d); return; }
+      if (!wantThink) { if (d) emitted += 1; emitText(d); return; }
       const t = think.feed(d);
-      if (t.reasoning) chunk({ reasoning_content: t.reasoning });
-      if (t.content) emitText(t.content);
+      if (t.reasoning) { emitted += 1; chunk({ reasoning_content: t.reasoning }); }
+      if (t.content) { emitted += 1; emitText(t.content); }
     },
-  }));
+  }), {
+    // 已经有输出就不再重试，避免两份内容拼在一起
+    shouldRetry: () => emitted === 0,
+  });
 
   if (closed) return;
 
