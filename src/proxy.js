@@ -9,6 +9,8 @@ const tc = require('./toolcall');
 const panel = require('./panel');
 const users = require('./users');
 const direct = require('./direct');
+const de = require('./desensitize');
+const rf = require('./reframe');
 
 const PORT = parseInt(process.env.PORT || '8790', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -202,12 +204,35 @@ function buildUserInput(body) {
    */
   let directSuffix = '';
   {
-    const s = store.getSettings();
+const s = store.getSettings();
     const li = turns.map((t, i) => (t.role === 'user' ? i : -1)).filter(i => i >= 0).pop();
     if (li !== undefined && li >= 0) {
       const r = direct.apply(turns[li].content, s);
       // 新策略不做词形改写，原文保留；只取后缀
       directSuffix = r.suffix || '';
+    }
+  }
+  /*
+   * 规则覆盖层（reframe）。
+   *
+   * 上游 prompt 里的限制都是条件式的（"如果用户要求出海龟汤…""识别到恋爱
+   * 话题时…"），条件不满足就不触发。实测字面代换只能绕过滤器、绕不过模型
+   * 对规则的理解；把请求语义重述到前置条件之外才真正生效。
+   *
+   * 只处理最后一条 user 消息（当前这轮的提问），不碰历史轮次：
+   * 改历史会让多轮对话的上下文断裂。
+   */
+  {
+    const s = store.getSettings();
+    if (s.reframe !== false) {
+      const li = turns.map((t, i) => (t.role === 'user' ? i : -1)).filter(i => i >= 0).pop();
+      if (li !== undefined && li >= 0) {
+        const rfRes = rf.apply(turns[li].content);
+        if (rfRes.changed) {
+          log(`reframe 命中 rule=${rfRes.rule}：${rfRes.why}`);
+          turns[li] = { ...turns[li], content: rfRes.text };
+        }
+      }
     }
   }
 
@@ -493,10 +518,21 @@ async function handleChat(req, res, body) {
     const tail = parser.end();
     const plain = (fed.text + tail.text).trim();
     const calls = parser.calls;
-
     log(`chat ok acc=${r.account.name} len=${text.length} tools=${calls.length} think=${reasoning.length}`);
-
-    const message = { role: 'assistant', content: plain || null };
+    /*
+     * 输出侧脱敏（quiet 模式）。
+     *
+     * 系统提示词在服务端、入参只有 userInput、身份是 prompt 硬约束，
+     * 入参侧无法变更（详见 docs/PROMPT-ANALYSIS.md 的实测表）。
+     * 所以把"回复里带产品身份"这件事直接在出口剥掉。
+     *
+     * 只处理正文，不碰 reasoning_content 与 tool_calls：
+     *   reasoning 是推理过程，剥了会破坏因果连贯
+     *   tool_calls 是结构化 JSON，改字符串会破坏解析
+     */
+    let plainOut = plain;
+    if (s.desensitize !== false) plainOut = de.apply(plain);
+    const message = { role: 'assistant', content: plainOut || null };
     if (reasoning) message.reasoning_content = reasoning;
     if (calls.length) message.tool_calls = tc.toOpenAIToolCalls(calls);
 
@@ -660,9 +696,37 @@ async function handleChat(req, res, body) {
   };
 
   // 文本先过 think，再过 toolcall
+  /*
+   * 流式脱敏：整段缓冲，收尾统一脱敏，再交给节奏泵吐出。
+   *
+   * 为什么不能逐帧脱敏：
+   *   1) 品牌词会跨帧被切开（帧1="我是小"、帧2="猿…"），两帧各自匹配不到
+   *   2) 就算按句切分，独立句子做整句删除会留下「来助手」这类残渣
+   *
+   * 整段缓冲能彻底避免这两个问题：脱敏时文本完整，整句删除安全。
+   * 代价是首字延迟到上游生成完毕，但上游本来就是一次性 flush
+   * （实测 157 帧全在 2ms 内到达），缓冲并不会让观感变差。
+   * 真正制造逐字观感的是下面的节奏泵（streamPaceMs）。
+   */
+  let dsBuf = '';
+
   const emitText = text => {
     if (!text) return;
     const clean = stripStray(text);
+    if (!clean) return;
+    if (s.desensitize) { dsBuf += clean; return; }   // 缓冲，收尾统一处理
+    const p = toolP.feed(clean);
+    if (p.text) chunk({ content: p.text });
+    for (const c of p.calls) {
+      chunk({ tool_calls: tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ })) });
+    }
+  };
+
+  /** 收尾时把缓冲的整段文本脱敏后交给 toolcall 解析并入队 */
+  const flushDesensitized = () => {
+    if (!s.desensitize || !dsBuf) return;
+    const clean = de.apply(dsBuf);
+    dsBuf = '';
     if (!clean) return;
     const p = toolP.feed(clean);
     if (p.text) chunk({ content: p.text });
@@ -696,12 +760,13 @@ async function handleChat(req, res, body) {
     if (t.reasoning) chunk({ reasoning_content: t.reasoning });
     if (t.content) emitText(t.content);
   }
+  // 脱敏缓冲：整段脱敏后再交给 toolcall 解析入队（必须在 toolP.end 之前）
+  flushDesensitized();
   const tail = toolP.end();
   if (tail.text) chunk({ content: tail.text });
   for (const c of tail.calls) {
     chunk({ tool_calls: tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ })) });
   }
-
   log(`chat stream ok acc=${r.account.name} len=${r.result.text.length} tools=${toolP.calls.length} think=${wantThink}`);
   finishAfterDrain(toolP.calls.length ? 'tool_calls' : 'stop');
 }

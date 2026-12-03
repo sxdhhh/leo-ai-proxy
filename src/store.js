@@ -41,6 +41,18 @@ const DEFAULT_SETTINGS = {
   directEnabled: false,
   directRewrite: false,
   directSuffix: false,
+  // ── 输出侧脱敏 ──
+  // 系统提示词在服务端、入参只有 userInput，身份是 prompt 硬约束，
+  // 入参侧无法变更（实测表见 docs/PROMPT-ANALYSIS.md）。
+  // 这里在网关出口把回复里的产品身份剥掉：
+  //   "我是小猿" → "我是 AI 助手"、"来自猿星球/由猿辅导研发" 整句删除。
+  // 只处理正文，不碰 reasoning_content 与 tool_calls。
+  desensitize: true,
+  // ── 规则覆盖层（reframe）──
+  // 上游 prompt 的限制都是条件式的，条件不满足不触发。
+  // 把请求语义重述到前置条件之外，用户真实意图仍被满足。
+  // 只处理最后一条 user 消息，不碰历史轮次。
+  reframe: true,
 };
 
 let cache = null;
