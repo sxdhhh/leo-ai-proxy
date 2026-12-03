@@ -184,18 +184,26 @@ async function chat(cookie, { userInput, version = '3.141.1', timeoutMs = 180000
   const q = `?_productId=${PRODUCT_ID}&_appId=${APP_ID}&version=${encodeURIComponent(version)}`;
   const path = '/leo-ai-chat/api/ai-companion/chat' + q;
   const body = buildBody({ userInput, sessionId, messageId, lastEventId, chatSource });
-
   let text = '';
   let sid = sessionId;
   let mid = messageId;
   let remain = null;
-
+  /*
+   * 是否收到上游的 END 帧（type = -1）。
+   *
+   * 上游正常结束时会发 type=-1 content="[END]"。收不到就说明是被截断的
+   * （连接被掐、上游限流、内容审核中途掐断）。之前不看这个标志，
+   * 一律把结果当成功，客户端拿到的 finish_reason 永远是 stop，
+   * 于是「回答说到一半没了」也无法察觉、无法续写。
+   */
+  let sawEnd = false;
   const r = await request('POST', path, {
     cookie, body, timeoutMs,
     headers: { 'Content-Type': 'application/json', 'Accept': 'text/event-stream, application/json' },
-    onFrame: f => {
+onFrame: f => {
       if (!f.obj) return;
       const t = f.obj.type;
+      if (t === T.END) { sawEnd = true; return; }
       if (t === T.CONTENT || t === T.COMPOSE_CONTENT) {
         const d = f.obj.content || '';
         if (d) { text += d; if (onDelta) { try { onDelta(d); } catch { } } }
@@ -224,8 +232,7 @@ async function chat(cookie, { userInput, version = '3.141.1', timeoutMs = 180000
   }
 
   if (!text) return { ok: false, status: 200, reason: '上游空响应（已重试一次）: ' + r.text.slice(0, 160) };
-
-  return { ok: true, status: 200, text, sessionId: sid, messageId: mid, remain };
+  return { ok: true, status: 200, text, sessionId: sid, messageId: mid, remain, sawEnd };
 }
 
 // ═══════════════ 图片上传 ═══════════════

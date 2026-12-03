@@ -111,6 +111,45 @@ function buildToolPrompt(tools) {
  *   p.feed(delta) -> {text: '普通文本', calls: [...完成的调用]}
  *   p.end()       -> {text: '残留文本', calls: [...]}
  */
+/*
+ * 分隔符变体表。
+ *
+ * ── 为什么需要容错 ──
+ *
+ * 实测（2026-12-03 截图取证）：模型会自己"发明"闭合标记。我们让它写
+ * <<<END_TOOL_CALL>>>，它实际写成 </TOOL_CALL>：
+ *
+ *     <<<TOOL_CALL>>>
+ *     {"name":"linuxexec","arguments":{...}}
+ *     </TOOL_CALL>          ← 不是我们约定的结束标记
+ *
+ * 严格匹配时这个块永远不闭合，收尾时整段原始标记被当普通文本吐给用户，
+ * 表现就是「tool call 不规范」「标记泄漏到正文/思考区」。
+ *
+ * 所以把常见写法都收进变体表，任一命中都算边界。
+ */
+const START_VARIANTS = [
+  '<<<TOOL_CALL>>>', '<<<TOOLCALL>>>', '<<<TOOL CALL>>>',
+  '<TOOL_CALL>', '<TOOLCALL>',
+  '[TOOL_CALL]', '[TOOLCALL]',
+];
+const END_VARIANTS = [
+  '<<<END_TOOL_CALL>>>', '<<<END_TOOLCALL>>>', '<<<END TOOL CALL>>>',
+  '</TOOL_CALL>', '</TOOLCALL>', '</TOOL CALL>',
+  '<END_TOOL_CALL>', '<END_TOOLCALL>',
+  '[/TOOL_CALL]', '[/TOOLCALL]', '[END_TOOL_CALL]', '[END_TOOLCALL]',
+];
+
+function escapeRe(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** 把变体表编译成一个正则（长的优先，避免短变体抢先匹配） */
+function buildVariantRe(list) {
+  const sorted = list.slice().sort((a, b) => b.length - a.length);
+  return new RegExp(sorted.map(escapeRe).join('|'));
+}
+
 class ToolCallParser {
   constructor() {
     const s = store.getSettings();
@@ -118,16 +157,21 @@ class ToolCallParser {
     this.start = s.toolCallStart || '<<<TOOL_CALL>>>';
     // ⚠ 不能叫 this.end —— 会覆盖原型上的 end() 方法
     this.endMark = s.toolCallEnd || '<<<END_TOOL_CALL>>>';
+    // 配置值 + 内置变体，去重
+    this.startList = [...new Set([this.start, ...START_VARIANTS])];
+    this.endList = [...new Set([this.endMark, ...END_VARIANTS])];
+    this.startRe = buildVariantRe(this.startList);
+    this.endRe = buildVariantRe(this.endList);
     this.buf = '';
     this.calls = [];
   }
 
-  /** 只保留「可能是 start 标记前缀」的尾巴，避免短文本被吞。 */
+  /** 只保留「可能是某个 start 变体前缀」的尾巴，避免短文本被吞。 */
   _holdLen() {
-    const max = Math.min(this.start.length - 1, this.buf.length);
+    const max = Math.min(20, this.buf.length);
     for (let n = max; n > 0; n--) {
       const tail = this.buf.slice(this.buf.length - n);
-      if (this.start.startsWith(tail)) return n;
+      if (this.startList.some(t => t.startsWith(tail))) return n;
     }
     return 0;
   }
@@ -137,43 +181,65 @@ class ToolCallParser {
     this.buf += delta;
     const outText = [];
     const outCalls = [];
-
     for (;;) {
-      const si = this.buf.indexOf(this.start);
-      if (si < 0) break;
-      const ei = this.buf.indexOf(this.endMark, si + this.start.length);
-      if (ei < 0) {
-        // 标记未闭合：先把标记前的文本吐出去，剩下的留着
+      const sm = this.startRe.exec(this.buf);
+      if (!sm) break;
+      const si = sm.index;
+      const afterStart = si + sm[0].length;
+      // 从 start 之后找任意一个 end 变体
+      const rest = this.buf.slice(afterStart);
+      const em = this.endRe.exec(rest);
+      if (!em) {
+        // 未闭合：先把标记前的文本吐出去，剩下的留着等后续帧
         if (si > 0) { outText.push(this.buf.slice(0, si)); this.buf = this.buf.slice(si); }
         break;
       }
+      const ei = afterStart + em.index;
       // 标记前的普通文本
       if (si > 0) outText.push(this.buf.slice(0, si));
-      const inner = this.buf.slice(si + this.start.length, ei).trim();
+      const inner = this.buf.slice(afterStart, ei).trim();
       const call = parseCall(inner);
       if (call) { this.calls.push(call); outCalls.push(call); }
-      this.buf = this.buf.slice(ei + this.endMark.length);
+      this.buf = this.buf.slice(ei + em[0].length);
     }
-
     // 没有未闭合标记时，只留可能的前缀尾巴
-    if (this.buf.indexOf(this.start) < 0) {
+    if (!this.startRe.test(this.buf)) {
       const hold = this._holdLen();
       if (this.buf.length > hold) {
         outText.push(this.buf.slice(0, this.buf.length - hold));
         this.buf = this.buf.slice(this.buf.length - hold);
       }
     }
-
     return { text: outText.join(''), calls: outCalls };
   }
 
+  /**
+   * 流结束。
+   *
+   * 关键：这里要抢救「未闭合的 tool call」。
+   *
+   * 模型常写出完整的 JSON 却给错结束标记（见类头注释）。旧实现把整段
+   * 当普通文本吐出，用户就会看到裸的 <<<TOOL_CALL>>> 和 JSON。
+   * 现在改为：只要 start 之后能解析出合法 JSON，就当一次真实调用收下，
+   * 并且把标记本身从输出文本里剔除。
+   */
   end() {
-    // 流结束：把残留缓冲当普通文本吐出（可能是未闭合的标记）
-    const rest = this.buf;
+    let rest = this.buf;
     this.buf = '';
+    const sm = this.startRe.exec(rest);
+    if (sm) {
+      const afterStart = sm.index + sm[0].length;
+      const inner = rest.slice(afterStart);
+      const call = parseCall(inner);
+      if (call) {
+        this.calls.push(call);
+        return { text: rest.slice(0, sm.index), calls: [call] };
+      }
+      // 解析不出：至少把标记本身去掉，别把裸标记泄漏给用户
+      return { text: rest.slice(0, sm.index) + inner.replace(this.endRe, ''), calls: [] };
+    }
     return { text: rest, calls: [] };
   }
-
   hasCalls() { return this.calls.length > 0; }
 }
 

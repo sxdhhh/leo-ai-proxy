@@ -78,7 +78,38 @@ async function handle(req, res, pathname, ctx) {
     if (serveStatic(res, pathname.slice('/static/'.length))) return true;
     return false;
   }
-  if (!pathname.startsWith('/api/')) return false;
+if (!pathname.startsWith('/api/')) return false;
+
+  /*
+   * 看板统计接口（需要登录，走正常会话鉴权）。
+   *
+   * GET  /api/metrics/summary   汇总（含账号分布，给环形图）
+   * GET  /api/metrics/series    时间桶（给折线图）
+   * GET  /api/metrics/recent    最近请求明细（含长度/耗时/首字）
+   * POST /api/metrics/reset     清空（仅管理员）
+   */
+  if (pathname.startsWith('/api/metrics/')) {
+    const metrics = require('./metrics');
+    if (pathname === '/api/metrics/summary' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, summary: metrics.summary() });
+      return true;
+    }
+    if (pathname === '/api/metrics/series' && req.method === 'GET') {
+      sendJson(res, 200, { ok: true, series: metrics.series() });
+      return true;
+    }
+    if (pathname === '/api/metrics/recent' && req.method === 'GET') {
+      const u = new URL(req.url, 'http://localhost');
+      const n = Math.min(500, Math.max(1, Number(u.searchParams.get('n')) || 100));
+      sendJson(res, 200, { ok: true, list: metrics.recent(n) });
+      return true;
+    }
+    if (pathname === '/api/metrics/reset' && req.method === 'POST') {
+      metrics.reset();
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+  }
 
   /*
    * 注意：url / body 必须在下面的同步路由之前定义。

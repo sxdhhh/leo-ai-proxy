@@ -153,6 +153,7 @@ async function doLogout() {
   TOKEN = '';
   localStorage.removeItem(TOKEN_KEY);
   ME = null;
+  stopDash();   // 停掉看板轮询，避免登出后还在空转
   showLogin();
   toast('已退出');
 }
@@ -178,8 +179,10 @@ async function enterMain() {
   }
   await loadOverview();
   if (ME.role === 'admin') await loadUsers();
-  await loadLogs();
+await loadLogs();
   await loadChainInfo();
+  // 看板：登录后开始 5 秒轮询，登出时停掉（避免后台空转）
+  startDash();
 }
 
 async function loadOverview() {
@@ -716,3 +719,226 @@ async function boot() {
 }
 
 boot();
+/* ═══════════ 请求看板 ═══════════ */
+const DASH_COLORS = ['#4aa96c','#e2564a','#d99a2b','#4a8fe2','#9a6ce2','#3fb8af','#e2864a','#8c8c8c'];
+
+function fmtMs(ms) {
+  if (!ms) return '-';
+  if (ms < 1000) return ms + 'ms';
+  return (ms / 1000).toFixed(2) + 's';
+}
+
+/** 画环形图。data: [{name, value}] */
+function drawRing(canvasId, data) {
+  const cv = document.getElementById(canvasId);
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const total = data.reduce((s, d) => s + d.value, 0);
+  const cx = W / 2, cy = H / 2, R = Math.min(W, H) / 2 - 4, r = R * 0.62;
+
+  if (!total) {
+    ctx.beginPath();
+    ctx.arc(cx, cy, (R + r) / 2, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(127,127,127,.25)';
+    ctx.lineWidth = R - r;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(127,127,127,.75)';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('无数据', cx, cy);
+    return;
+  }
+
+  let start = -Math.PI / 2;
+  data.forEach((d, i) => {
+    if (!d.value) return;
+    const ang = (d.value / total) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R, start, start + ang);
+    ctx.arc(cx, cy, r, start + ang, start, true);
+    ctx.closePath();
+    ctx.fillStyle = DASH_COLORS[i % DASH_COLORS.length];
+    ctx.fill();
+    start += ang;
+  });
+
+  // 中心总数
+  ctx.fillStyle = 'rgba(127,127,127,.92)';
+  ctx.font = 'bold 16px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(String(total), cx, cy - 5);
+  ctx.font = '10px sans-serif';
+  ctx.fillStyle = 'rgba(127,127,127,.6)';
+  ctx.fillText('总计', cx, cy + 11);
+}
+
+/** 画图例 */
+function drawLegend(elId, data) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const total = data.reduce((s, d) => s + d.value, 0) || 1;
+  el.innerHTML = data.filter(d => d.value > 0).map((d, i) => {
+    const pct = Math.round((d.value / total) * 100);
+    return '<div class="lg"><span class="dot" style="background:'
+      + DASH_COLORS[i % DASH_COLORS.length] + '"></span>'
+      + '<span class="nm">' + d.name + '</span>'
+      + '<span class="vl">' + d.value + ' / ' + pct + '%</span></div>';
+  }).join('') || '<div class="lg"><span class="nm">无数据</span></div>';
+}
+
+/** 时间趋势折线：柱状请求数 + 折线首字延迟 */
+function drawTrend(series) {
+  const cv = document.getElementById('dashTrend');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  if (!series.length) {
+    ctx.fillStyle = 'rgba(127,127,127,.55)';
+    ctx.font = '12px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('暂无数据', W / 2, H / 2);
+    return;
+  }
+
+  const padL = 34, padR = 34, padT = 10, padB = 16;
+  const iw = W - padL - padR, ih = H - padT - padB;
+  const maxCount = Math.max(1, ...series.map(s => s.count));
+  const maxTtft = Math.max(1, ...series.map(s => s.ttftAvg));
+  const bw = iw / series.length;
+
+  // 中线
+  ctx.strokeStyle = 'rgba(127,127,127,.15)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, padT + ih);
+  ctx.lineTo(padL + iw, padT + ih);
+  ctx.stroke();
+
+  // 柱：请求数
+  series.forEach((s, i) => {
+    const h = (s.count / maxCount) * (ih - 8);
+    const x = padL + i * bw + bw * 0.18;
+    const w = Math.max(2, bw * 0.64);
+    ctx.fillStyle = s.fail > 0 ? 'rgba(226,86,74,.55)' : 'rgba(74,169,108,.55)';
+    ctx.fillRect(x, padT + ih - h, w, h);
+  });
+
+  // 折线：首字延迟
+  ctx.strokeStyle = '#4a8fe2';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  let started = false;
+  series.forEach((s, i) => {
+    if (!s.ttftAvg) return;
+    const x = padL + i * bw + bw / 2;
+    const y = padT + ih - (s.ttftAvg / maxTtft) * (ih - 8);
+    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // 轴标
+  ctx.fillStyle = 'rgba(127,127,127,.6)';
+  ctx.font = '10px sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(maxCount + '次', padL - 4, padT + 8);
+  ctx.textAlign = 'left';
+  ctx.fillText(fmtMs(maxTtft), padL + iw + 4, padT + 8);
+}
+
+let dashTimer = null;
+
+async function loadDash(manual) {
+  try {
+    const [s, sr, rc] = await Promise.all([
+      api('/api/metrics/summary'),
+      api('/api/metrics/series'),
+      api('/api/metrics/recent?n=50'),
+    ]);
+    if (!s || !s.ok) return;
+    const m = s.summary;
+
+    document.getElementById('dashTotal').textContent = m.total + ' 次';
+    document.getElementById('kTotal').textContent = m.total;
+    document.getElementById('kRate').textContent = m.successRate + '%';
+    document.getElementById('kTtft').textContent = fmtMs(m.ttftAvg);
+    document.getElementById('kDur').textContent = fmtMs(m.durAvg);
+    document.getElementById('kIn').textContent = m.inCharsAvg;
+    document.getElementById('kOut').textContent = m.outCharsAvg;
+
+    // 环形图 1：状态分布
+    const st = [
+      { name: '成功', value: m.ok },
+      { name: '失败', value: m.fail },
+      { name: '截断', value: m.trunc },
+    ];
+    drawRing('ringStatus', st);
+    drawLegend('legendStatus', st);
+
+    // 环形图 2：请求类型
+    const ty = [
+      { name: '流式', value: m.stream },
+      { name: '非流式', value: m.total - m.stream },
+      { name: '带思考', value: m.think },
+      { name: '带工具', value: m.withTools },
+    ];
+    drawRing('ringType', ty);
+    drawLegend('legendType', ty);
+
+    // 环形图 3：账号分布
+    const ac = Object.keys(m.byAccount || {}).map(k => ({ name: k, value: m.byAccount[k] }));
+    ac.sort((a, b) => b.value - a.value);
+    drawRing('ringAcc', ac);
+    drawLegend('legendAcc', ac);
+
+    drawTrend((sr && sr.series) || []);
+
+    // 明细
+    const tb = document.getElementById('dashBody');
+    const list = (rc && rc.list) || [];
+    if (!list.length) {
+      tb.innerHTML = '<tr><td colspan="10" class="empty">暂无请求</td></tr>';
+    } else {
+      tb.innerHTML = list.map(r => {
+        const t = new Date(r.at);
+        const hh = String(t.getHours()).padStart(2, '0')
+          + ':' + String(t.getMinutes()).padStart(2, '0')
+          + ':' + String(t.getSeconds()).padStart(2, '0');
+        const fc = r.ok
+          ? (r.finish === 'length' ? 'warn' : 'okc')
+          : 'bad';
+        const fl = r.ok ? (r.finish || 'stop') : 'error';
+        return '<tr>'
+          + '<td>' + hh + '</td>'
+          + '<td>' + (r.account || '-') + '</td>'
+          + '<td>' + (r.stream ? '是' : '否') + '</td>'
+          + '<td>' + (r.think ? '是' : '-') + '</td>'
+          + '<td>' + (r.tools || '-') + '</td>'
+          + '<td>' + r.inChars + '</td>'
+          + '<td>' + r.outChars + '</td>'
+          + '<td>' + fmtMs(r.ttftMs) + '</td>'
+          + '<td>' + fmtMs(r.durMs) + '</td>'
+          + '<td class="' + fc + '">' + fl + '</td>'
+          + '</tr>';
+      }).join('');
+    }
+
+    if (manual) toast && toast('已刷新');
+  } catch (e) {
+    console.warn('看板加载失败', e);
+  }
+}
+
+// 登录后自动轮询（每 5 秒）
+function startDash() {
+  if (dashTimer) clearInterval(dashTimer);
+  loadDash(false);
+  dashTimer = setInterval(() => loadDash(false), 5000);
+}
+function stopDash() {
+  if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
+}

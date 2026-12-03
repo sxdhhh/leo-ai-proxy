@@ -12,6 +12,7 @@ const direct = require('./direct');
 const de = require('./desensitize');
 const rf = require('./reframe');
 const budget = require('./budget');
+const metrics = require('./metrics');
 
 const PORT = parseInt(process.env.PORT || '8790', 10);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -457,29 +458,37 @@ function buildThinkPrompt(level = 'medium') {
   /*
    * 档位设计（实测校准，2026-12-03）：
    *
-   * 原来的提示词只给结构不给深度，结果三档几乎没差别
-   * （low≈120 / medium≈170 / high≈205 字，low 与 medium 太接近）。
-   * 现在按档位控制「标题条数 + 每条的展开要求」：
+   * ── 一个反直觉的坑 ──
    *
-   *   low     只留 3 个标题，每条约 1 句      → 目标 80~120 字
-   *   medium  4 个标题，每条约 2 句          → 目标 150~220 字
-   *   high    4 个标题 + 自查与备选方案       → 目标 250+ 字
+   * 最初 high 档写的是「1. 用户到底要什么（含潜台词）」，本意是让推理更细。
+   * 结果角色扮演、创作类请求开始被拒——模型在显式分析"潜台词"时，
+   * 会顺手做一次政策审视，然后得出「这和我的人设冲突」并拒绝。
+   *
+   * 也就是说：要求它分析动机 = 要求它审查动机。这是提示词自己制造的拒绝。
+   *
+   * 现在所有档位都改成纯任务视角：「要交付什么」「怎么组织」，
+   * 不出现「潜台词」「是否合适」「该不该」这类触发审查的词。
+   *
+   * 三档实测分层（2026-12-03）：
+   *   low     3 个标题，每条一句      → 77~78 字
+   *   medium  4 个标题，要写中间过程  → 186~232 字
+   *   high    5 个标题，含校验与备选  → 501~584 字
    */
   const CFG = {
     low: {
       heads: [
-        '1. 要做什么：',
-        '2. 怎么做：',
+        '1. 要交付什么：',
+        '2. 怎么组织：',
         '3. 结论：',
       ],
       rules: ['- 每条一句话讲完，不要展开。'],
     },
     medium: {
       heads: [
-        '1. 用户到底要什么：',
-        '2. 我已经知道什么 / 还缺什么：',
+        '1. 这次要交付什么：',
+        '2. 手上已有哪些信息：',
         '3. 我的处理步骤：',
-        '4. 结论与自查：',
+        '4. 结果自查：',
       ],
       rules: [
         '- 四行标题都要出现，每行至少要有一句完整的话，不能只留标题。',
@@ -488,11 +497,11 @@ function buildThinkPrompt(level = 'medium') {
     },
     high: {
       heads: [
-        '1. 用户到底要什么（含潜台词）：',
-        '2. 已知条件 / 缺失信息 / 需要哪些工具：',
+        '1. 这次要交付什么：',
+        '2. 已有信息 / 还缺什么 / 需要哪些工具：',
         '3. 处理步骤（逐步展开，含中间结果）：',
-        '4. 结论与自查（换个角度验一遍）：',
-        '5. 可能的坑或备选做法：',
+        '4. 结果自查（换个角度验一遍）：',
+        '5. 备选做法或需要留意的细节：',
       ],
       rules: [
         '- 五行标题都要出现，每行至少两句，写足细节。',
@@ -605,6 +614,16 @@ async function handleChat(req, res, body) {
   const model = body.model || 'deepseek-r1';
   // 宽容解析：客户端可能传 true / "true" / 1 / "1"，都算要流式
   const stream = toBool(body.stream, false);
+  /*
+   * 计时起点。
+   *
+   * t0 用于总耗时；firstByteAt 在第一次真正往客户端写数据时打点，
+   * 两者相减就是首字延迟（TTFT）。上游是「整段生成完再一次性 flush」，
+   * 所以 TTFT 才是用户真正感受到的等待。
+   */
+  const t0 = Date.now();
+  let firstByteAt = 0;
+  const markFirstByte = () => { if (!firstByteAt) firstByteAt = Date.now(); };
   const { userInput, wantThink } = buildUserInput(body);
 
   if (!userInput) {
@@ -660,13 +679,29 @@ async function handleChat(req, res, body) {
     const message = { role: 'assistant', content: plainOut || null };
     if (reasoning) message.reasoning_content = reasoning;
     if (calls.length) message.tool_calls = tc.toOpenAIToolCalls(calls);
-
+    // 上游没发 END 帧 = 中途被掐断（限流/审核/连接断），
+    // 用 length 标记，客户端才知道该续写而不是当完成了。
+    const finishReason = calls.length
+      ? 'tool_calls'
+      : (r.result.sawEnd === false ? 'length' : 'stop');
+    metrics.record({
+      ttftMs: Date.now() - t0,
+      durMs: Date.now() - t0,
+      inChars: userInput.length,
+      outChars: plainOut.length,
+      stream: false,
+      ok: true,
+      account: r.account && r.account.name,
+      finish: finishReason,
+      think: wantThink,
+      tools: calls.length,
+    });
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
       choices: [{
         index: 0,
         message,
-        finish_reason: calls.length ? 'tool_calls' : 'stop',
+        finish_reason: finishReason,
       }],
       usage: {
         prompt_tokens: userInput.length,
@@ -686,7 +721,11 @@ async function handleChat(req, res, body) {
   });
 
   let closed = false;
-  const writeRaw = o => { if (!closed) res.write('data: ' + JSON.stringify(o) + '\n\n'); };
+  const writeRaw = o => {
+    if (closed) return;
+    markFirstByte();   // 第一次真正往客户端写数据 = 首字延迟打点
+    res.write('data: ' + JSON.stringify(o) + '\n\n');
+  };
 
   /* ── 节奏重排（pace）──
    *
@@ -880,11 +919,19 @@ async function handleChat(req, res, body) {
     // 已经有输出就不再重试，避免两份内容拼在一起
     shouldRetry: () => emitted === 0,
   });
-
   if (closed) return;
-
   if (!r.ok) {
     log(`chat stream 失败 tried=${r.tried} reason=${r.lastReason}`);
+    metrics.record({
+      ttftMs: firstByteAt ? firstByteAt - t0 : 0,
+      durMs: Date.now() - t0,
+      inChars: userInput.length,
+      outChars: 0,
+      stream: true, ok: false,
+      account: (r.account && r.account.name) || '',
+      finish: 'error', think: wantThink, tools: 0,
+      reason: r.lastReason || '全部账号失败',
+    });
     write({ error: { message: r.lastReason || '全部账号失败', type: 'upstream_error' } });
     return finishAfterDrain('stop');
   }
@@ -903,7 +950,20 @@ async function handleChat(req, res, body) {
     chunk({ tool_calls: tc.toOpenAIToolCalls([c]).map(x => ({ ...x, index: toolIdx++ })) });
   }
   log(`chat stream ok acc=${r.account.name} len=${r.result.text.length} tools=${toolP.calls.length} think=${wantThink}`);
-  finishAfterDrain(toolP.calls.length ? 'tool_calls' : 'stop');
+  const streamFinish = toolP.calls.length
+    ? 'tool_calls'
+    : (r.result.sawEnd === false ? 'length' : 'stop');
+  metrics.record({
+    ttftMs: firstByteAt ? firstByteAt - t0 : (Date.now() - t0),
+    durMs: Date.now() - t0,
+    inChars: userInput.length,
+    outChars: r.result.text.length,
+    stream: true, ok: true,
+    account: r.account && r.account.name,
+    finish: streamFinish, think: wantThink,
+    tools: toolP.calls.length,
+  });
+  finishAfterDrain(streamFinish);
 }
 
 // ─────── 路由 ───────

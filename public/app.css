@@ -158,3 +158,106 @@ button.btn-block{width:100%;padding:11px}
   .topbar{flex-direction:column;gap:10px}
   .userbox{width:100%;justify-content:space-between}
 }
+/* ─────────── 请求看板 ─────────── */
+.dash-kpi {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(96px, 1fr));
+  gap: 8px;
+  margin: 10px 0 16px;
+}
+.kpi {
+  background: rgba(127,127,127,.09);
+  border-radius: 10px;
+  padding: 10px 8px;
+  text-align: center;
+}
+.kpi-v {
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+}
+.kpi-l {
+  font-size: 11px;
+  opacity: .62;
+  margin-top: 3px;
+}
+.dash-rings {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+}
+.ring-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: rgba(127,127,127,.06);
+  border-radius: 12px;
+  padding: 10px 8px;
+}
+.ring-title {
+  font-size: 12px;
+  opacity: .72;
+  margin-bottom: 6px;
+  align-self: flex-start;
+}
+.ring-box .ring-title { align-self: center; }
+.ring-legend {
+  margin-top: 8px;
+  width: 100%;
+  font-size: 11px;
+  line-height: 1.7;
+}
+.ring-legend .lg {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ring-legend .dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.ring-legend .nm {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: .8;
+}
+.ring-legend .vl {
+  font-variant-numeric: tabular-nums;
+  opacity: .65;
+}
+.dash-table-wrap {
+  max-height: 320px;
+  overflow: auto;
+  border-radius: 10px;
+  border: 1px solid rgba(127,127,127,.14);
+}
+.dash-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.dash-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg, #1b1b1b);
+  font-weight: 500;
+  opacity: .75;
+  padding: 7px 8px;
+  text-align: left;
+  white-space: nowrap;
+  border-bottom: 1px solid rgba(127,127,127,.18);
+}
+.dash-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(127,127,127,.08);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.dash-table tr:last-child td { border-bottom: none; }
+.dash-table .bad { color: #e2564a; }
+.dash-table .warn { color: #d99a2b; }
+.dash-table .okc { color: #4aa96c; }
