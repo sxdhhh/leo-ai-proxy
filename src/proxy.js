@@ -199,12 +199,41 @@ function buildUserInput(body) {
       thinkLevel = e === 'minimal' ? 'low' : e;
     }
   }
-  const wantThink = !!thinkLevel
+  /*
+   * 设置里的 thinkLevel 本身就是总开关。
+   *
+   * ── 旧逻辑的问题 ──
+   *
+   * 旧代码只认客户端传的 reasoning_effort / thinking / enable_thinking。
+   * 客户端一个都不传时 wantThink=false，完全不思考。
+   *
+   * 但面板里明明设了 thinkLevel=medium，用户以为已经开了，
+   * 结果看板上「带思考」永远是 0 —— 这就是「思考了也不显示思考」。
+   *
+   * ── 现在的规则 ──
+   *
+   *   thinkLevel = 'off' | ''  → 不思考（显式关闭）
+   *   thinkLevel = 'low'/'medium'/'high' → 默认就思考，用这个档位
+   *   客户端传了 reasoning_effort     → 以客户端为准（覆盖设置）
+   *   客户端传 thinking:false          → 显式关闭（覆盖设置）
+   *
+   * 这样默认行为是「开了就一直有」，不需要每个客户端都记得带参数。
+   */
+  const settingLevel = String(s.thinkLevel || '').toLowerCase();
+  const settingOff = !settingLevel || settingLevel === 'off' || settingLevel === 'none';
+
+  // 客户端是否主动表态
+  const clientSaidOn = !!thinkLevel
     || toBool(body.thinking, false)
     || toBool(body.enable_thinking, false);
+  const clientSaidOff = body.thinking === false || body.enable_thinking === false;
+
+  // 最终是否思考：客户端表态优先，否则看设置项
+  const wantThink = clientSaidOn || (!settingOff && !clientSaidOff);
+
   if (wantThink && !thinkLevel) {
-    // 只给了布尔、没给档位：用设置项里的默认档位
-    thinkLevel = s.thinkLevel || 'medium';
+    // 客户端没给档位：用设置项里的档位
+    thinkLevel = settingOff ? 'medium' : settingLevel;
   }
   const thinkPrompt = wantThink ? buildThinkPrompt(thinkLevel) : '';
 
@@ -710,11 +739,15 @@ async function handleChat(req, res, body) {
       inChars: userInput.length,
       outChars: plainOut.length,
       stream: false,
+      streamActual: false,
       ok: true,
       account: r.account && r.account.name,
       finish: finishReason,
-      think: wantThink,
+      thinkWanted: wantThink,
+      // 实际产出的思考字数：客户端开了 think 且模型真的吐了 reasoning 才算
+      thinkChars: reasoning ? reasoning.length : 0,
       tools: calls.length,
+      model,
     });
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
@@ -926,13 +959,15 @@ async function handleChat(req, res, body) {
    * 重试——否则客户端会收到「前半段 + 另一账号的完整版」，看起来就是重复。
    */
   let emitted = 0;
+  // 累计实际产出的思考字数（含 onDelta 和收尾两段）
+  let thinkAcc = 0;
   const r = await pool.run(acc => up.chat(acc.cookie, {
     userInput, version: s.upstreamVersion, timeoutMs: s.timeoutMs,
     onDelta: d => {
       if (closed) return;
       if (!wantThink) { if (d) emitted += 1; emitText(d); return; }
       const t = think.feed(d);
-      if (t.reasoning) { emitted += 1; chunk({ reasoning_content: t.reasoning }); }
+      if (t.reasoning) { emitted += 1; thinkAcc += t.reasoning.length; chunk({ reasoning_content: t.reasoning }); }
       if (t.content) { emitted += 1; emitText(t.content); }
     },
   }), {
@@ -947,10 +982,12 @@ async function handleChat(req, res, body) {
       durMs: Date.now() - t0,
       inChars: userInput.length,
       outChars: 0,
-      stream: true, ok: false,
+      stream: true, streamActual: true, ok: false,
       account: (r.account && r.account.name) || '',
-      finish: 'error', think: wantThink, tools: 0,
+      finish: 'error', thinkWanted: wantThink, thinkChars: thinkAcc,
+      tools: 0,
       reason: r.lastReason || '全部账号失败',
+      model,
     });
     write({ error: { message: r.lastReason || '全部账号失败', type: 'upstream_error' } });
     return finishAfterDrain('stop');
@@ -959,7 +996,7 @@ async function handleChat(req, res, body) {
   // 收尾：先把 think 残留吐完
   if (wantThink) {
     const t = think.end();
-    if (t.reasoning) chunk({ reasoning_content: t.reasoning });
+    if (t.reasoning) { thinkAcc += t.reasoning.length; chunk({ reasoning_content: t.reasoning }); }
     if (t.content) emitText(t.content);
   }
   // 脱敏缓冲：整段脱敏后再交给 toolcall 解析入队（必须在 toolP.end 之前）
@@ -978,10 +1015,12 @@ async function handleChat(req, res, body) {
     durMs: Date.now() - t0,
     inChars: userInput.length,
     outChars: r.result.text.length,
-    stream: true, ok: true,
+    stream: true, streamActual: true, ok: true,
     account: r.account && r.account.name,
-    finish: streamFinish, think: wantThink,
+    finish: streamFinish,
+    thinkWanted: wantThink, thinkChars: thinkAcc,
     tools: toolP.calls.length,
+    model,
   });
   finishAfterDrain(streamFinish);
 }

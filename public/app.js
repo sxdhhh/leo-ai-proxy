@@ -880,10 +880,12 @@ async function loadDash(manual) {
     drawLegend('legendStatus', st);
 
     // 环形图 2：请求类型
+    // 「流式」按客户端请求统计；「带思考」按实际产出思考统计
+    // （旧版按 wantThink 统计，客户端没带 reasoning_effort 时会显示 0，误导）
     const ty = [
       { name: '流式', value: m.stream },
       { name: '非流式', value: m.total - m.stream },
-      { name: '带思考', value: m.think },
+      { name: '实际思考', value: m.think },
       { name: '带工具', value: m.withTools },
     ];
     drawRing('ringType', ty);
@@ -915,8 +917,8 @@ async function loadDash(manual) {
         return '<tr>'
           + '<td>' + hh + '</td>'
           + '<td>' + (r.account || '-') + '</td>'
-          + '<td>' + (r.stream ? '是' : '否') + '</td>'
-          + '<td>' + (r.think ? '是' : '-') + '</td>'
+          + '<td>' + (r.stream ? (r.streamActual === false ? '降级' : '是') : '否') + '</td>'
+          + '<td>' + ((r.thinkChars || 0) > 0 ? r.thinkChars + '字' : '-') + '</td>'
           + '<td>' + (r.tools || '-') + '</td>'
           + '<td>' + r.inChars + '</td>'
           + '<td>' + r.outChars + '</td>'
