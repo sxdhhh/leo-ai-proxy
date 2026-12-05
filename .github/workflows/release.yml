@@ -53,7 +53,9 @@ jobs:
             cf_asset: cloudflared-linux-arm64
             archive: tar.gz
           - name: darwin-x64
-            os: macos-13
+            # macos-13 已下线（job 会 0 实例、直接 failure）。
+            # macos-15-intel 是当前仍在支持的 Intel macOS runner。
+            os: macos-15-intel
             node_arch: darwin-x64
             cf_asset: cloudflared-darwin-amd64.tgz
             archive: tar.gz
