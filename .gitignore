@@ -1,44 +1,45 @@
-# 依赖
-node_modules/
-npm-debug.log*
 
-# 运行时数据（含账号 cookie 与密钥，绝不入库）
-data/store.json
-data/store.json.tmp
-data/cookie_test.txt
-data/t[0-9]*.sh
-data/probe*.sh
-data/len.sh
-data/freq.sh
-data/rate*.sh
-data/keytest.sh
-data/final.sh
-data/*.log
-logs/
-.run.pid
-
-# 但提示词模板是源码资产，必须入库
 !data/prompt-strict.txt
-
-# 逆向产物（体积大，按需自行拉取）
-analysis/
-
-# 系统
-.DS_Store
-Thumbs.db
-*.swp
-
-# 编辑器
-.vscode/
-.idea/
-
+# 但提示词模板是源码资产，必须入库
+# 依赖
 # 测试脚本与数据备份（含 cookie，绝不入库）
+# 系统
+# 编辑器
+# 运行时数据（含账号 cookie 与密钥，绝不入库）
+# 逆向产物（体积大，按需自行拉取）
+*.pyc
+*.swp
+.DS_Store
+.idea/
+.run.pid
+.vscode/
+Thumbs.db
+__pycache__/
+analysis/
 data/*.bak
-data/store.json*
+data/*.bak*
+data/*.log
+data/cookie_test.txt
+data/final.sh
 data/findword.py
 data/fix_prompt.py
-data/think*.sh
-data/img*.sh
+data/freq.sh
 data/full.sh
-data/usertest.sh
+data/img*.sh
+data/keytest.sh
+data/len.sh
 data/multiturn.sh
+data/probe*.sh
+data/rate*.sh
+data/store.json
+data/store.json*
+data/store.json.tmp
+data/t[0-9]*.sh
+data/think*.sh
+data/usertest.sh
+dist/
+logs/
+logs/*
+node_modules/
+npm-debug.log*
+runtime/
