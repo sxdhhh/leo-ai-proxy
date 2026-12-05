@@ -13,6 +13,10 @@ const pool = require('./pool');
 const up = require('./upstream');
 const users = require('./users');
 const leoLogin = require('./leo-login');
+const { Tunnel } = require('./tunnel');
+
+/** 隧道单例：整个进程只跑一条。 */
+const tunnel = new Tunnel();
 
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 
@@ -229,13 +233,21 @@ if (!pathname.startsWith('/api/')) return false;
 
   if (pathname === '/api/auth/me' && req.method === 'GET') {
     if (!user) return sendJson(res, 401, { ok: false, error: '未登录' }), true;
-    sendJson(res, 200, {
+    /*
+     * 管理员额外带 tunnel 状态：前端据此决定显不显示穿透卡片。
+     * 普通用户连字段都拿不到（不是空值，是整段不存在）。
+     */
+    const payload = {
       ok: true,
       user: {
         id: user.id, username: user.username, role: user.role,
         createdAt: user.createdAt, lastLogin: user.lastLogin,
       },
-    });
+    };
+    if (user.role === 'admin') {
+      payload.tunnel = tunnel.status();
+    }
+    sendJson(res, 200, payload);
     return true;
   }
 
@@ -450,6 +462,42 @@ if (!pathname.startsWith('/api/')) return false;
   }
 
   // ═══════════ 用户管理（仅管理员）═══════════
+  /*
+   * ─────────── 临时内网穿透（管理员专属）───────────
+   *
+   * 这条隧道把本机端口暴露到公网，任何拿到 URL 的人都能打开面板登录页。
+   * 所以包括「查询状态」在内的**所有**接口都要 isAdmin 判定 ——
+   * 普通用户连「有没有开隧道」都不需要知道。
+   */
+  if (pathname === '/api/tunnel' && req.method === 'GET') {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    const port = Number(process.env.PORT || 8790);   // 进程真实监听端口
+    sendJson(res, 200, { ok: true, tunnel: tunnel.status(), port });
+    return true;
+  }
+
+  if (pathname === '/api/tunnel/start' && req.method === 'POST') {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    const port = Number(process.env.PORT || 8790);   // 进程真实监听端口
+    try {
+      const r = await tunnel.start(port);
+      log(`隧道已启动 ${r.url} → 127.0.0.1:${port}`);
+      sendJson(res, 200, { ok: true, url: r.url, tunnel: tunnel.status() });
+    } catch (e) {
+      log('隧道启动失败: ' + e.message);
+      sendJson(res, 500, { ok: false, error: e.message, tunnel: tunnel.status() });
+    }
+    return true;
+  }
+
+  if (pathname === '/api/tunnel/stop' && req.method === 'POST') {
+    if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
+    const r = tunnel.stop();
+    log('隧道已停止');
+    sendJson(res, 200, { ok: true, stopped: r.stopped, tunnel: tunnel.status() });
+    return true;
+  }
+
   if (pathname === '/api/users' && req.method === 'GET') {
     if (!isAdmin) { sendJson(res, 403, { ok: false, error: '需要管理员权限' }); return true; }
     sendJson(res, 200, { ok: true, users: users.listUsers() });

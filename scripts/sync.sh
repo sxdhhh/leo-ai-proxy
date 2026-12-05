@@ -15,7 +15,7 @@
 
 set -u
 
-PEER="${PEER_URL:-http://DEPLOY_HOST:8808}"
+PEER="${PEER_URL:-http://$DEPLOY_HOST:8808}"
 SELF="${SELF_URL:-http://127.0.0.1:8790}"
 TOKEN="${SYNC_TOKEN:-}"
 LOG="/opt/leo-ai-proxy/logs/sync.log"

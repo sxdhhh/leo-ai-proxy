@@ -164,6 +164,7 @@ async function enterMain() {
   $('whoami').textContent = ME.username + (ME.role === 'admin' ? ' · 管理员' : '');
   $('usersCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   $('settingsCard').style.display = ME.role === 'admin' ? 'block' : 'none';
+  $('tunnelCard').style.display = ME.role === 'admin' ? 'block' : 'none';
   /*
    * 密码是管理员重置的初始值 → 登录后立刻提醒改密。
    *
@@ -944,3 +945,126 @@ function startDash() {
 function stopDash() {
   if (dashTimer) { clearInterval(dashTimer); dashTimer = null; }
 }
+
+/* ══════════════════════════════════════════════════════════════
+ *  临时内网穿透
+ *
+ *  地址只在本次进程内有效。每次 start 都会拿到新域名 ——
+ *  trycloudflare 不保证复用。所以界面上要明确提示这一点，
+ *  而不是让用户把旧地址贴到别处去用。
+ * ══════════════════════════════════════════════════════════════ */
+(function initTunnelUI() {
+  const card = $('tunnelCard');
+  if (!card) return;
+
+  const tag = $('tunnelTag');
+  const urlBox = $('tunnelUrlBox');
+  const urlInput = $('tunnelUrl');
+  const meta = $('tunnelMeta');
+  const logs = $('tunnelLogs');
+
+  function fmtUptime(ms) {
+    if (!ms || ms < 0) return '';
+    const s = Math.floor(ms / 1000);
+    if (s < 60) return s + ' 秒';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + ' 分 ' + (s % 60) + ' 秒';
+    return Math.floor(m / 60) + ' 小时 ' + (m % 60) + ' 分';
+  }
+
+  function render(t) {
+    if (!t) return;
+    if (t.running && t.url) {
+      tag.textContent = '运行中';
+      tag.style.color = '#2ecc71';
+      urlBox.style.display = 'block';
+      urlInput.value = t.url;
+      $('tunnelOpen').href = t.url;
+      meta.textContent = '已运行 ' + fmtUptime(t.uptimeMs)
+        + '　本地端口 ' + (t.targetPort || '-');
+    } else if (t.running) {
+      tag.textContent = '启动中';
+      tag.style.color = '#f1c40f';
+      urlBox.style.display = 'none';
+    } else {
+      tag.textContent = t.error ? '已停止（有错误）' : '未启动';
+      tag.style.color = t.error ? '#e74c3c' : '#888';
+      urlBox.style.display = 'none';
+      meta.textContent = t.error || '';
+    }
+
+    if (t.logs && t.logs.length) {
+      logs.style.display = 'block';
+      logs.textContent = t.logs.join(String.fromCharCode(10));
+      logs.scrollTop = logs.scrollHeight;
+    } else {
+      logs.style.display = 'none';
+    }
+  }
+
+  async function refresh() {
+    try {
+      const d = await api('/api/tunnel');
+      render(d.tunnel);
+    } catch (e) {
+      /* 非管理员不该看到这张卡片，静默即可 */
+    }
+  }
+
+  $('tunnelStart').onclick = async () => {
+    const btn = $('tunnelStart');
+    btn.disabled = true;
+    btn.textContent = '启动中…';
+    try {
+      const d = await api('/api/tunnel/start', { method: 'POST' });
+      render(d.tunnel);
+      toast('隧道已启动', 'ok');
+    } catch (e) {
+      toast('启动失败：' + e.message, 'err', 6000);
+      await refresh();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '启动隧道';
+    }
+  };
+
+  $('tunnelStop').onclick = async () => {
+    try {
+      const d = await api('/api/tunnel/stop', { method: 'POST' });
+      render(d.tunnel);
+      toast('隧道已停止', 'ok');
+    } catch (e) {
+      toast('停止失败：' + e.message, 'err');
+    }
+  };
+
+  $('tunnelRefresh').onclick = refresh;
+
+  $('tunnelCopy').onclick = async () => {
+    const url = urlInput.value;
+    if (!url) return;
+    try {
+      /* navigator.clipboard 只在安全上下文（https / localhost）可用。
+       * 面板常跑在 http://IP:端口，此时回落到 execCommand。 */
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        urlInput.removeAttribute('readonly');
+        urlInput.select();
+        urlInput.setSelectionRange(0, url.length);
+        document.execCommand('copy');
+        urlInput.setAttribute('readonly', 'readonly');
+      }
+      $('tunnelCopy').textContent = '已复制';
+      setTimeout(() => { $('tunnelCopy').textContent = '复制'; }, 1500);
+      toast('地址已复制到剪贴板', 'ok');
+    } catch (e) {
+      urlInput.focus();
+      urlInput.select();
+      toast('自动复制失败，已选中文本，请按 Ctrl+C', 'err', 5000);
+    }
+  };
+
+  /* 登录后拉一次状态：管理员刷新页面时能直接看到隧道还在不在 */
+  setTimeout(() => { if (ME && ME.role === 'admin') refresh(); }, 400);
+})();

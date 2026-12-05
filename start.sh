@@ -24,6 +24,10 @@ mkdir -p data logs
 
 # ─────────── 找 node ───────────
 find_node() {
+  # 发行版内置运行时优先 —— 用户不需要自己装 Node
+  for cand in     "$PWD/runtime/node"     "$(cd "$(dirname "$0")" && pwd)/runtime/node" ; do
+    [ -x "$cand" ] && { echo "$cand"; return 0; }
+  done
   if command -v node >/dev/null 2>&1; then echo node; return 0; fi
   for p in \
     "$HOME/.nvm/versions/node"/*/bin/node \
@@ -149,6 +153,10 @@ do_start() {
 
   echo
   echo "正在启动..."
+  # 内置 cloudflared：隧道功能直接用它，无需用户在 PATH 里装
+  if [ -x "$PWD/runtime/cloudflared" ] && [ -z "${CLOUDFLARED_PATH:-}" ]; then
+    export CLOUDFLARED_PATH="$PWD/runtime/cloudflared"
+  fi
   PORT="$port" setsid "$NODE" src/proxy.js >> "$LOG_FILE" 2>&1 < /dev/null &
   echo $! > "$PID_FILE"
 

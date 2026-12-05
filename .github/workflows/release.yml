@@ -1,0 +1,287 @@
+name: release
+
+# ══════════════════════════════════════════════════════════════
+# 打包「开箱即用」发行版
+#
+# 目标：用户下载解压后直接 ./start.sh 就能跑，不需要自己装 Node、
+# 也不需要自己装 cloudflared。
+#
+# 每个平台一个压缩包：
+#   leo-ai-proxy-<version>-linux-x64.tar.gz
+#   leo-ai-proxy-<version>-linux-arm64.tar.gz
+#   leo-ai-proxy-<version>-darwin-x64.tar.gz
+#   leo-ai-proxy-<version>-darwin-arm64.tar.gz
+#   leo-ai-proxy-<version>-win-x64.zip
+#
+# 包内结构：
+#   start.sh / start.bat
+#   src/ public/ scripts/ package.json
+#   runtime/node            ← 内置 Node 运行时
+#   runtime/cloudflared     ← 内置 cloudflared（隧道用）
+#
+# ══════════════════════════════════════════════════════════════
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（不含 v），留空用 package.json 的 version'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+            node_arch: linux-x64
+            cf_asset: cloudflared-linux-amd64
+            archive: tar.gz
+          - name: linux-arm64
+            os: ubuntu-22.04
+            node_arch: linux-arm64
+            cf_asset: cloudflared-linux-arm64
+            archive: tar.gz
+          - name: darwin-x64
+            os: macos-13
+            node_arch: darwin-x64
+            cf_asset: cloudflared-darwin-amd64.tgz
+            archive: tar.gz
+          - name: darwin-arm64
+            os: macos-14
+            node_arch: darwin-arm64
+            cf_asset: cloudflared-darwin-arm64.tgz
+            archive: tar.gz
+          - name: win-x64
+            os: windows-2022
+            node_arch: win-x64
+            cf_asset: cloudflared-windows-amd64.exe
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 读取版本号
+        id: ver
+        shell: bash
+        run: |
+          V="${{ github.event.inputs.version }}"
+          if [ -z "$V" ]; then
+            V=$(node -p "require('./package.json').version")
+          fi
+          # tag 触发时以 tag 为准（去掉前导 v）
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "版本: $V"
+
+      # ── 内置 Node 运行时 ──
+      #
+      # 不用 actions/setup-node，因为要的是**可再分发**的官方二进制包，
+      # 而不是 runner 上装好的那份。直接下 nodejs.org 的 tarball/zip。
+      - name: 下载 Node 运行时
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_VER=$(node -p "process.version.slice(1)")
+          # 固定用 LTS 主版本，避免每次 CI 跟着 runner 的 node 版本漂
+          NODE_VER="20.18.1"
+          echo "Node 运行时版本: $NODE_VER"
+          mkdir -p runtime
+
+          case "${{ matrix.node_arch }}" in
+            win-x64)
+              URL="https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}-win-x64.zip"
+              curl -fsSL "$URL" -o /tmp/node.zip
+              unzip -q /tmp/node.zip -d /tmp/nodeext
+              cp "/tmp/nodeext/node-v${NODE_VER}-win-x64/node.exe" runtime/node.exe
+              ;;
+            *)
+              URL="https://nodejs.org/dist/v${NODE_VER}/node-v${NODE_VER}-${{ matrix.node_arch }}.tar.xz"
+              curl -fsSL "$URL" -o /tmp/node.tar.xz
+              tar -xJf /tmp/node.tar.xz -C /tmp
+              cp "/tmp/node-v${NODE_VER}-${{ matrix.node_arch }}/bin/node" runtime/node
+              chmod +x runtime/node
+              ;;
+          esac
+
+          ls -lh runtime/
+
+      # ── 内置 cloudflared ──
+      #
+      # 从 Cloudflare 官方 release 拿。这个二进制是「临时内网穿透」
+      # 功能用的，缺了它隧道卡片会报「找不到 cloudflared」。
+      - name: 下载 cloudflared
+        shell: bash
+        run: |
+          set -euo pipefail
+          CF_BASE="https://github.com/cloudflare/cloudflared/releases/latest/download"
+          ASSET="${{ matrix.cf_asset }}"
+          echo "cloudflared 资产: $ASSET"
+          mkdir -p runtime
+
+          case "$ASSET" in
+            *.tgz)
+              curl -fsSL "$CF_BASE/$ASSET" -o /tmp/cf.tgz
+              tar -xzf /tmp/cf.tgz -C /tmp
+              cp /tmp/cloudflared runtime/cloudflared
+              chmod +x runtime/cloudflared
+              ;;
+            *.exe)
+              curl -fsSL "$CF_BASE/$ASSET" -o runtime/cloudflared.exe
+              ;;
+            *)
+              curl -fsSL "$CF_BASE/$ASSET" -o runtime/cloudflared
+              chmod +x runtime/cloudflared
+              ;;
+          esac
+
+          ls -lh runtime/
+
+      - name: 校验运行时可用
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f runtime/node.exe ]; then
+            ./runtime/node.exe -v
+            ./runtime/cloudflared.exe --version
+          else
+            ./runtime/node -v
+            ./runtime/cloudflared --version
+          fi
+
+      # ── 组装发行包 ──
+      - name: 组装
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          NAME="leo-ai-proxy-${V}-${{ matrix.name }}"
+          mkdir -p "dist/$NAME"
+
+          # 只带运行所需的东西，不带 .git / data / logs / analysis
+          cp -r src public scripts package.json "dist/$NAME/"
+          cp README.md "dist/$NAME/" 2>/dev/null || true
+          cp LICENSE "dist/$NAME/" 2>/dev/null || true
+          cp -r runtime "dist/$NAME/"
+
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            cp start.bat "dist/$NAME/" 2>/dev/null || true
+          else
+            cp start.sh "dist/$NAME/"
+            chmod +x "dist/$NAME/start.sh"
+          fi
+
+          # data / logs 目录留空壳，首次运行会自己写
+          mkdir -p "dist/$NAME/data" "dist/$NAME/logs"
+
+          echo "=== 包内容 ==="
+          find "dist/$NAME" -maxdepth 2 -type f | sort | head -40
+
+      - name: 打包
+        shell: bash
+        run: |
+          set -euo pipefail
+          V="${{ steps.ver.outputs.version }}"
+          NAME="leo-ai-proxy-${V}-${{ matrix.name }}"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            # Windows 上用 7z 保证权限与长路径兼容
+            7z a -tzip "${NAME}.zip" "$NAME" > /dev/null
+          else
+            tar -czf "${NAME}.tar.gz" "$NAME"
+          fi
+          ls -lh
+          # 生成校验和
+          if [ -f "${NAME}.zip" ]; then
+            sha256sum "${NAME}.zip" > "${NAME}.zip.sha256" 2>/dev/null || \
+              shasum -a 256 "${NAME}.zip" > "${NAME}.zip.sha256"
+          else
+            sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256" 2>/dev/null || \
+              shasum -a 256 "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256"
+          fi
+          cat *.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  release:
+    name: 发布 Release
+    needs: build
+    runs-on: ubuntu-22.04
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: 列出产物
+        run: ls -lh dist/
+
+      - name: 创建 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', github.event.inputs.version) }}
+          name: leo-ai-proxy ${{ github.ref_type == 'tag' && github.ref_name || github.event.inputs.version }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          body: |
+            ## 开箱即用发行版
+
+            每个平台一个压缩包，**内置 Node 运行时和 cloudflared**，
+            解压即用，不需要自己装环境。
+
+            | 平台 | 文件 |
+            |---|---|
+            | Linux x64 | `leo-ai-proxy-*-linux-x64.tar.gz` |
+            | Linux arm64 | `leo-ai-proxy-*-linux-arm64.tar.gz` |
+            | macOS Intel | `leo-ai-proxy-*-darwin-x64.tar.gz` |
+            | macOS Apple Silicon | `leo-ai-proxy-*-darwin-arm64.tar.gz` |
+            | Windows x64 | `leo-ai-proxy-*-win-x64.zip` |
+
+            ### 用法
+
+            ```bash
+            tar -xzf leo-ai-proxy-*-linux-x64.tar.gz
+            cd leo-ai-proxy-*-linux-x64
+            ./start.sh
+            ```
+
+            Windows 解压后双击 `start.bat`。
+
+            启动后打开 `http://127.0.0.1:8790/panel`，
+            默认管理员账号 `admin` / `admin`，**首次登录后请立刻改密码**。
+
+            ### 临时内网穿透
+
+            面板「临时内网穿透」卡片（仅管理员可见）点「启动隧道」，
+            会拉起一条 Cloudflare 快速隧道并自动显示公网地址，
+            点「复制」即可拿到 `https://xxx.trycloudflare.com`。
+
+            地址只在本次进程内有效，停止或重启会换新的。
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256

@@ -4,12 +4,12 @@
 
 **面板**
 ```
-http://DEPLOY_HOST:8808/panel
+http://$DEPLOY_HOST:8808/panel
 ```
 
 **API Base**
 ```
-http://DEPLOY_HOST:8808/v1
+http://$DEPLOY_HOST:8808/v1
 ```
 
 ## 为什么是 8808，不是 80/443
@@ -77,11 +77,11 @@ sshpass -p "$PASS" scp -o StrictHostKeyChecking=no \
   root@DEPLOY_HOST_AWS1:/opt/leo-ai-proxy/data/store.json /tmp/store-aws1.json
 
 # 推到阿里云（先停服务，避免内存 cache 覆盖）
-sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@DEPLOY_HOST \
+sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@$DEPLOY_HOST \
   'systemctl stop leo-ai-proxy'
 sshpass -p "$PASS" scp -o StrictHostKeyChecking=no \
-  /tmp/store-aws1.json root@DEPLOY_HOST:/opt/leo-ai-proxy/data/store.json
-sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@DEPLOY_HOST \
+  /tmp/store-aws1.json root@$DEPLOY_HOST:/opt/leo-ai-proxy/data/store.json
+sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@$DEPLOY_HOST \
   'chmod 600 /opt/leo-ai-proxy/data/store.json; systemctl start leo-ai-proxy'
 ```
 
@@ -95,14 +95,32 @@ systemctl status leo-ai-proxy
 systemctl restart leo-ai-proxy
 journalctl -u leo-ai-proxy -n 50 --no-pager
 tail -f /opt/leo-ai-proxy/logs/proxy.log
-curl -s http://DEPLOY_HOST:8808/health
+curl -s http://$DEPLOY_HOST:8808/health
 nginx -t && systemctl reload nginx
 ```
 
 ## 管理员
 
 - 账号：`sxd`
-- 密码：`REDACTED_ADMIN_PASSWORD`
+- 密码：**不写在这里。** 见服务器 `/root/.leo-admin-pass`（权限 600），
+  或 `systemctl cat leo-ai-proxy | grep ADMIN_PASS`。
+
+要改密码，用仓库里的脚本（先停服、改完自验、再启服）：
+
+```bash
+systemctl stop leo-ai-proxy
+python3 /opt/leo-ai-proxy/scripts/set_admin_password.py \
+  /opt/leo-ai-proxy/data/store.json sxd '<新密码>'
+systemctl start leo-ai-proxy
+```
+
+顺序不能反。`store.js` 的 `persist()` 用内存 `cache` 整体覆盖磁盘，
+先改文件后重启会让旧值被写回去（这个坑踩过一次）。
+
+管理员初始化读的是 systemd 环境变量 `ADMIN_PASS`，但它只在
+「一个管理员都没有」时生效（`ensureAdmin`）；日常登录走的是
+store.json 里的 scrypt 哈希，改密码改的是后者。
+
 
 ## 更新代码
 
@@ -114,8 +132,8 @@ tar czf /tmp/leo.tar.gz --exclude='.git' --exclude='data/store.json' \
 
 # 上传并重启
 PASS=$(head -1 /root/.vps-pass)
-sshpass -p "$PASS" scp -o StrictHostKeyChecking=no /tmp/leo.tar.gz root@DEPLOY_HOST:/tmp/
-sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@DEPLOY_HOST \
+sshpass -p "$PASS" scp -o StrictHostKeyChecking=no /tmp/leo.tar.gz root@$DEPLOY_HOST:/tmp/
+sshpass -p "$PASS" ssh -o StrictHostKeyChecking=no root@$DEPLOY_HOST \
   'cd /opt && tar xzf /tmp/leo.tar.gz && systemctl restart leo-ai-proxy'
 ```
 

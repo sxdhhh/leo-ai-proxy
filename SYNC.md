@@ -8,8 +8,8 @@
 |---|---|
 | `https://leosxd.kdns.fr/` | `302 → /panel` |
 | `https://leosxd.kdns.fr/panel` | `200` |
-| `http://DEPLOY_HOST:8808/` | `302 → /panel` |
-| `http://DEPLOY_HOST:8808/panel` | `200` |
+| `http://$DEPLOY_HOST:8808/` | `302 → /panel` |
+| `http://$DEPLOY_HOST:8808/panel` | `200` |
 
 之前是直接把面板渲染在 `/` 上——能用，但地址栏停在根路径，刷新和分享链接都不一致。
 
@@ -58,7 +58,7 @@ POST /api/sync/push     接收快照并合并
 | 项 | aws-1 | 阿里云 |
 |---|---|---|
 | IP | `DEPLOY_HOST_AWS1` | `DEPLOY_HOST` |
-| 对端地址 | `http://DEPLOY_HOST:8808` | `https://leosxd.kdns.fr` |
+| 对端地址 | `http://$DEPLOY_HOST:8808` | `https://leosxd.kdns.fr` |
 | 本机地址 | `http://127.0.0.1:8790` | `http://127.0.0.1:8790` |
 
 阿里云这边对端必须用域名而不是 `DEPLOY_HOST_AWS1:8790`：aws-1 的 8790 只监听本地，对外由 Caddy 在 443 按域名反代，直连 IP 的 8790 是 `000`。

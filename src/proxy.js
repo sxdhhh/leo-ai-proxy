@@ -1088,9 +1088,16 @@ server.timeout = 0;
 server.keepAliveTimeout = 75000;
 
 server.listen(PORT, HOST, () => {
-  // 初始化管理员
-  const admUser = process.env.ADMIN_USER || 'sxd';
-  const admPwd = process.env.ADMIN_PASS || 'REDACTED_ADMIN_PASSWORD';
+  // ── 初始化管理员 ──
+  //
+  // ensureAdmin 只在「一个管理员都没有」时建号，所以这段默认值
+  // 只影响全新部署。已有管理员的实例走的是 store.json 里的 scrypt 哈希，
+  // 这里改成什么都不影响存量。
+  //
+  // 发行版默认 admin / admin，开箱即用。
+  // 生产部署请用环境变量覆盖，不要留默认值。
+  const admUser = process.env.ADMIN_USER || 'admin';
+  const admPwd = process.env.ADMIN_PASS || 'admin';
   try {
     const created = users.ensureAdmin(admUser, admPwd);
     if (created) log(`已初始化管理员 ${created.username}`);

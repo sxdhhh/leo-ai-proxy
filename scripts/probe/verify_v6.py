@@ -1,5 +1,19 @@
 #!/usr/bin/env python3
 import json,time,urllib.request
+
+import os
+
+def _admin_pwd():
+    """管理员密码不再硬编码。从环境变量或 /root/.leo-admin-pass 读。"""
+    v = os.environ.get('LEO_ADMIN_PASS')
+    if v:
+        return v
+    try:
+        with open('/root/.leo-admin-pass') as f:
+            return f.read().strip()
+    except OSError:
+        raise SystemExit('请设置 LEO_ADMIN_PASS，或把密码写入 /root/.leo-admin-pass')
+
 GW='http://127.0.0.1:8790'
 KEY=open('/tmp/leokey.txt').read().strip()
 def ask(q,stream=False,think=None,timeout=180):
@@ -43,7 +57,7 @@ def adm(path,method='GET',data=None):
     import urllib.error
     tk=None
     # 管理员登录拿 token
-    body=json.dumps({'username':'sxd','password':'REDACTED_ADMIN_PASSWORD'}).encode()
+    body=json.dumps({'username':'sxd','password': _admin_pwd()}).encode()
     r=urllib.request.Request(GW+'/api/auth/login',data=body,headers={'Content-Type':'application/json'})
     tk=json.loads(urllib.request.urlopen(r,timeout=20).read().decode()).get('token')
     req=urllib.request.Request(GW+path,headers={'Authorization':'Bearer '+tk})

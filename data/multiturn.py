@@ -3,6 +3,20 @@
 import json
 import urllib.request
 
+import os
+
+def _admin_pwd():
+    """管理员密码不再硬编码。从环境变量或 /root/.leo-admin-pass 读。"""
+    v = os.environ.get('LEO_ADMIN_PASS')
+    if v:
+        return v
+    try:
+        with open('/root/.leo-admin-pass') as f:
+            return f.read().strip()
+    except OSError:
+        raise SystemExit('请设置 LEO_ADMIN_PASS，或把密码写入 /root/.leo-admin-pass')
+
+
 B = 'http://127.0.0.1:8790'
 
 
@@ -21,7 +35,7 @@ def post(path, body, auth=None):
 
 
 # ── 登录拿面板 token ──
-r = post('/api/auth/login', {'username': 'sxd', 'password': 'REDACTED_ADMIN_PASSWORD'})
+r = post('/api/auth/login', {'username': 'sxd', 'password': _admin_pwd()})
 TOKEN = r['token']
 AUTH = 'Bearer ' + TOKEN
 
