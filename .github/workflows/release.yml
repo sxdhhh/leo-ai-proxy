@@ -149,19 +149,80 @@ jobs:
 
           ls -lh runtime/
 
-      - name: 校验运行时可用
+      # ── 校验运行时 ──
+      #
+      # 注意：不能直接 `./runtime/node -v`。
+      # matrix 里 linux-arm64 / darwin-arm64 是在 x64 runner 上交叉打包的，
+      # 那个架构的二进制在本机跑不起来，会报 Exec format error（exit 126）。
+      #
+      # 所以按「本机架构 == 目标架构」分两种校验：
+      #   同架构 → 真跑一次 -v / --version，能跑通才算对
+      #   跨架构 → 只验文件特征（magic / ELF or PE or Mach-O 头 + 非空）
+      # ── 校验运行时 ──
+      #
+      # 注意：不能一律 `./runtime/node -v`。
+      # matrix 里 linux-arm64 / darwin-arm64 是在 x64 runner 上交叉打包的，
+      # 那个架构的二进制在本机跑不起来，会报 Exec format error（exit 126）。
+      #
+      # 所以按「本机架构 == 目标架构」分两种校验：
+      #   同架构 → 真跑一次 -v / --version
+      #   跨架构 → 只验文件特征（非空 + 大小合理 + 魔术字节）
+      - name: 校验运行时
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f runtime/node.exe ]; then
-            ./runtime/node.exe -v
-            ./runtime/cloudflared.exe --version
-          else
-            ./runtime/node -v
-            ./runtime/cloudflared --version
+
+          TARGET="${{ matrix.node_arch }}"
+          HOST_ARCH=$(uname -m)
+          HOST_OS=$(uname -s | tr '[:upper:]' '[:lower:]')
+
+          case "$TARGET" in
+            linux-x64)    TOS=linux;   TARCH=x86_64  ;;
+            linux-arm64)  TOS=linux;   TARCH=aarch64 ;;
+            darwin-x64)   TOS=darwin;  TARCH=x86_64  ;;
+            darwin-arm64) TOS=darwin;  TARCH=arm64   ;;
+            win-x64)      TOS=windows; TARCH=x86_64  ;;
+            *)            TOS=unknown; TARCH=unknown ;;
+          esac
+
+          SAME=no
+          if [ "$HOST_OS" = "$TOS" ] && [ "$HOST_ARCH" = "$TARCH" ]; then
+            SAME=yes
           fi
 
-      # ── 组装发行包 ──
+          NODE_BIN=runtime/node
+          CF_BIN=runtime/cloudflared
+          if [ -f runtime/node.exe ]; then NODE_BIN=runtime/node.exe; fi
+          if [ -f runtime/cloudflared.exe ]; then CF_BIN=runtime/cloudflared.exe; fi
+
+          echo "目标 $TOS/$TARCH　宿主 $HOST_OS/$HOST_ARCH　同架构 $SAME"
+
+          if [ "$SAME" = "yes" ]; then
+            echo "--- 同架构：真跑一次 ---"
+            "$NODE_BIN" -v
+            "$CF_BIN" --version | head -1
+          else
+            echo "--- 跨架构：只验文件特征 ---"
+            for f in "$NODE_BIN" "$CF_BIN"; do
+              if [ ! -s "$f" ]; then echo "FAIL: $f 为空"; exit 1; fi
+              SZ=$(stat -c%s "$f" 2>/dev/null || stat -f%z "$f")
+              if [ "$SZ" -lt 1000000 ]; then
+                echo "FAIL: $f 只有 $SZ 字节，疑似下载失败"; exit 1
+              fi
+              echo "  ok $f  $SZ 字节"
+            done
+
+            MK=$(head -c4 "$NODE_BIN" | od -An -tx1 | tr -d " \n")
+            echo "  魔术字节: $MK"
+            case "$MK" in
+              7f454c46) echo "  头: ELF" ;;
+              cffaedfe|feedfacf|cefaedfe|edfacffe) echo "  头: Mach-O" ;;
+              4d5a*) echo "  头: PE" ;;
+              *) echo "  头: 未识别（交叉构建下不作阻断）" ;;
+            esac
+          fi
+
+
       - name: 组装
         shell: bash
         run: |
