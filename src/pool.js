@@ -5,6 +5,25 @@ const up = require('./upstream');
 
 let rrIndex = 0;
 
+/**
+ * 调用方 → 账号 id 的绑定表（进程内存）。
+ *
+ * 上游的对话上下文按 cookie（账号）记，和 sessionId 无关：同一账号
+ * 换全新 sessionId 再问，依然记得该账号之前说过的话（实测）。
+ * 所以要让不同调用方互不串台，只能保证「每个调用方始终用同一个账号」。
+ *
+ * 不落盘：重启后重新分配即可——换到另一个账号就是换了一个隔离空间。
+ */
+const callerBinding = new Map();
+
+/** 调用方标识 → 已绑定且仍可用的账号；没有就返回 null。 */
+function boundAccount(caller) {
+  if (!caller) return null;
+  const id = callerBinding.get(caller);
+  if (!id) return null;
+  return available().find(a => a.id === id) || null;
+}
+
 /** 取出当前可用的账号列表（enabled && status !== 'invalid'）。 */
 function available() {
   const all = store.listAccounts();
@@ -18,7 +37,49 @@ function pick(exclude = []) {
   const list = available().filter(a => !exclude.includes(a.id));
   if (!list.length) return null;
   const s = store.getSettings();
+  return pickFrom(list, s, exclude);
+}
 
+/**
+ * 带调用方绑定的选号。
+ *
+ * 不同调用方绝不能共用同一个账号 —— 上游上下文按 cookie 记，
+ * 共用就会把别人说过的话当成本轮上下文（窜台）。
+ * 因此按调用方绑定账号：首次分配后固定，直到该账号不可用。
+ *
+ * @param {string|null} caller 调用方标识；null 时退回占位策略
+ * @param {string[]} exclude   本次请求已试过的账号 id
+ */
+function pickFor(caller, exclude = []) {
+  const list = available().filter(a => !exclude.includes(a.id));
+  if (!list.length) return null;
+  const s = store.getSettings();
+
+  if (caller) {
+    const bound = boundAccount(caller);
+    if (bound && !exclude.includes(bound.id)) return bound;
+    // 已绑定的账号不可用了 → 重新分配（不在 exclude 里）
+
+    /*
+     * 重新分配时必须避开「已被其他调用方绑定」的账号。
+     *
+     * 不做这一步的话，sticky 策略下 pickFrom 总返回同一个账号
+     * （lastUsed 最大那个），于是两个调用方首次分配都会绑到它，
+     * 隔离等于没做 —— 实测踩过：c1、c2 都拿到 xuyuqing。
+     */
+    const taken = new Set();
+    for (const [c, id] of callerBinding) if (c !== caller) taken.add(id);
+    const free = list.filter(a => !taken.has(a.id));
+
+    const next = pickFrom(free.length ? free : list, s, exclude);
+    if (next) callerBinding.set(caller, next.id);
+    return next;
+  }
+  return pickFrom(list, s, exclude);
+}
+
+/** 策略本体。 */
+function pickFrom(list, s, exclude = []) {
   switch (s.strategy) {
     case 'least_used':
       return list.slice().sort((a, b) => a.useCount - b.useCount || a.lastUsed - b.lastUsed)[0];
@@ -61,7 +122,7 @@ async function run(fn, opt = {}) {
         lastReason: (lastReason || '失败') + '（已开始输出，不再重试以免内容重复）',
       };
     }
-    const acc = pick(tried);
+    const acc = pickFor(opt.caller || null, tried);
     if (!acc) {
       return { ok: false, tried: tried.length, lastReason: lastReason || '没有可用账号' };
     }
@@ -130,4 +191,4 @@ function summary() {
   };
 }
 
-module.exports = { pick, run, checkAll, summary, available };
+module.exports = { pick, pickFor, run, checkAll, summary, available, callerBinding };

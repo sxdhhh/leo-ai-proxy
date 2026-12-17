@@ -9,6 +9,7 @@ const tc = require('./toolcall');
 const panel = require('./panel');
 const users = require('./users');
 const direct = require('./direct');
+const resetHint = require('./reset');
 const de = require('./desensitize');
 const rf = require('./reframe');
 const budget = require('./budget');
@@ -80,6 +81,31 @@ function readBody(req) {
 }
 
 function tryJson(s) { try { return JSON.parse(s); } catch { return null; } }
+
+/**
+ * 识别调用方，用于「账号独占」隔离。
+ *
+ * 上游上下文按 cookie（账号）记，和 sessionId 无关（实测：同账号换全
+ * 新 sessionId 依然记得之前的暗号，换账号不记得）。所以要让不同调用方
+ * 不串台，唯一可靠的办法是每个调用方固定用同一个账号。
+ *
+ * 标识来源（优先级从高到低）：
+ *   - API key：key:id（同一把 key 永远落同一个账号）
+ *   - 面板登录会话：user:<userId>
+ *   - 都没有（密钥池为空的本机模式）：anon（都归一个调用方）
+ */
+function callerId(req) {
+  const h = (req.headers['authorization'] || '').trim();
+  const m = /^Bearer\s+(.+)$/i.exec(h);
+  const tok = m ? m[1].trim() : '';
+  if (tok) {
+    const hit = store.verifyKey(tok);
+    if (hit) return 'key:' + hit.id;
+    const sess = users.getSession(tok);
+    if (sess) return 'user:' + (sess.userId || (sess.user && sess.user.id) || '');
+  }
+  return 'anon';
+}
 
 /** 校验 Bearer key。密钥池为空时不校验（本机自用方便）。
  *  也接受面板登录会话 token，方便面板内直接调。 */
@@ -271,6 +297,18 @@ function buildUserInput(body) {
 
   const tailHint = [toolPrompt, thinkPrompt, styleHint].filter(Boolean).join('\n');
 
+  /*
+   * 语境重置（防窜台）。
+   *
+   * 上游的对话上下文是按 cookie（账号）记的，号池在多调用方间轮换账号时，
+   * 别人的历史会被当成本轮上下文读进来（实测：换全新 sessionId 仍然记得）。
+   * 协议里没有清会话的接口，但实测「在用户问题后加一句短声明」有效：
+   * 模型就会当这是全新会话，不引用旧内容。
+   *
+   * 必须后置（拼在用户问题之后），前置会被当注入识破。
+   */
+  const resetSuffix = resetHint.build(s);
+
   /* ── 破甲：改写最后一条用户消息 + 追加极短后缀 ──
    *
    * 只处理【最后一条 user 消息】——那才是当前这轮的提问。
@@ -316,6 +354,9 @@ const s = store.getSettings();
   if (turns.length <= 1 && !hasToolHistory) {
     parts.push(turns[0] ? turns[0].content : '');
     if (directSuffix) parts.push(directSuffix);
+    // reset 紧跟用户问题：实测必须是「问题 → 空行 → reset」才生效。
+    // 把 tailHint 塞在中间（即使有空行）模型就不理 reset 了。
+    if (resetSuffix) parts.push(resetSuffix);
     if (tailHint) parts.push(tailHint);
   } else {
     /*
@@ -357,6 +398,9 @@ const s = store.getSettings();
     }
     parts.push(lines.map(x => x.text).join('\n\n'));
     parts.push('助手：');
+    // reset 紧跟用户问题：实测必须是「问题 → 空行 → reset」才生效。
+    // 把 tailHint 塞在中间（即使有空行）模型就不理 reset 了。
+    if (resetSuffix) parts.push(resetSuffix);
     if (tailHint) parts.push(tailHint);
   }
 
@@ -686,11 +730,13 @@ async function handleChat(req, res, body) {
   const id = 'chatcmpl-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const created = Math.floor(Date.now() / 1000);
 
+  const caller = callerId(req);
+
   // ─────────── 非流式 ───────────
   if (!stream) {
     const r = await pool.run(acc => up.chat(acc.cookie, {
       userInput, version: s.upstreamVersion, timeoutMs: s.timeoutMs,
-    }));
+    }), { caller });
 
     if (!r.ok) {
       log(`chat 失败 tried=${r.tried} reason=${r.lastReason}`);
@@ -973,6 +1019,7 @@ async function handleChat(req, res, body) {
   }), {
     // 已经有输出就不再重试，避免两份内容拼在一起
     shouldRetry: () => emitted === 0,
+    caller,
   });
   if (closed) return;
   if (!r.ok) {

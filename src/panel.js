@@ -552,7 +552,11 @@ if (!pathname.startsWith('/api/')) return false;
     const allowed = ['strategy', 'maxFails', 'autoRetry', 'retryTimes', 'systemPromptMode',
       'systemPrompt', 'toolCallEnabled', 'toolCallStart', 'toolCallEnd',
       'upstreamVersion', 'timeoutMs', 'panelPassword', 'logKeep',
-      'directEnabled', 'directRewrite', 'directSuffix', 'strictPrompt', 'streamPaceMs'];
+      'directEnabled', 'directRewrite', 'directSuffix', 'strictPrompt', 'streamPaceMs',
+      // 语境重置（防窜台）：开关 + 自定义后缀文本
+      'contextReset', 'contextResetHint',
+      'reframe', 'noNonsense', 'desensitize', 'thinkLevel', 'toolCallMode',
+      'maxTotalChars', 'maxToolResultChars', 'maxToolCallsPerTurn'];
     const patch = {};
     for (const k of allowed) if (b[k] !== undefined) patch[k] = b[k];
     const s = store.updateSettings(patch);
